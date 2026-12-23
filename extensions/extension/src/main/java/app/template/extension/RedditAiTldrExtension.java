@@ -108,6 +108,20 @@ public final class RedditAiTldrExtension {
     private static volatile Object sRedditOkHttpClient = null;
     private static volatile long sLastCaptureLogMs = 0L;
 
+    // Captured real GraphQL comment payloads directly from Reddit's own OkHttp responses (zero 403, zero extra requests).
+    private static final java.util.Map<String, ThreadData> sGqlThreads =
+            java.util.Collections.synchronizedMap(new java.util.LinkedHashMap<String, ThreadData>(32, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(java.util.Map.Entry<String, ThreadData> eldest) {
+                    return size() > 30;
+                }
+            });
+    private static final java.util.Set<Object> sInstrumentedBuilders =
+            java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>());
+    private static final java.util.concurrent.ConcurrentHashMap<String, Object> sInterceptorsByLoader =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final Pattern POST_ID_PATTERN = Pattern.compile("t3_([a-z0-9]{5,10})");
+
     private static final String SYSTEM_PROMPT =
             "You write clear, skimmable Reddit thread recaps for people reading on a phone.\n\n" +
             "Tone: casual and readable. Never insult or mock anyone.\n\n" +
@@ -373,11 +387,19 @@ public final class RedditAiTldrExtension {
                 MAIN.post(() -> loadingView.setText("Reading comments & drafting recap..."));
                 String prompt = null;
                 String sourceLabel = "";
-                ThreadData thread = null;
-                try {
-                    thread = fetchThreadJson(permalink);
-                } catch (Exception e) {
-                    Log.w(TAG, "JSON fetch failed: " + e.getMessage());
+                ThreadData thread = sGqlThreads.get(threadId);
+                if (thread != null && !thread.comments.isEmpty()) {
+                    Log.i(TAG, "Using captured GQL thread for " + threadId + " comments=" + thread.comments.size());
+                } else {
+                    try {
+                        thread = fetchThreadJson(permalink);
+                    } catch (Exception e) {
+                        Log.w(TAG, "JSON fetch failed: " + e.getMessage());
+                    }
+                    // Merge partial GQL title/post if network failed
+                    if (thread == null && sGqlThreads.containsKey(threadId)) {
+                        thread = sGqlThreads.get(threadId);
+                    }
                 }
 
                 if (thread != null && (!thread.comments.isEmpty() || !thread.title.isEmpty())) {
@@ -668,6 +690,204 @@ public final class RedditAiTldrExtension {
             }
         } catch (Throwable ignored) {
             // Never disrupt Reddit's networking
+        }
+    }
+
+    /**
+     * Called at the start of Lokhttp3/OkHttpClient$Builder;->build()Lokhttp3/OkHttpClient;
+     * Attaches a single lightweight application interceptor that peeks decompressed JSON
+     * responses from cf.gql-fed.reddit.com (never consumes the body, zero extra requests).
+     */
+    public static void installGqlInterceptor(Object builder) {
+        if (builder == null) return;
+        try {
+            synchronized (sInstrumentedBuilders) {
+                if (!sInstrumentedBuilders.add(builder)) return;
+            }
+            ClassLoader cl = builder.getClass().getClassLoader();
+            if (cl == null) return;
+            String loaderKey = String.valueOf(System.identityHashCode(cl));
+            Object interceptor = sInterceptorsByLoader.get(loaderKey);
+            if (interceptor == null) {
+                final Class<?> interceptorCls = Class.forName("okhttp3.Interceptor", false, cl);
+                interceptor = java.lang.reflect.Proxy.newProxyInstance(
+                        cl,
+                        new Class<?>[]{interceptorCls},
+                        (proxy, method, args) -> {
+                            String mName = method.getName();
+                            if ("equals".equals(mName)) return proxy == args[0];
+                            if ("hashCode".equals(mName)) return System.identityHashCode(proxy);
+                            if ("toString".equals(mName)) return "RedditAiTldrGqlInterceptor";
+                            if (!"intercept".equals(mName) || args == null || args.length != 1) return null;
+
+                            Object chain = args[0];
+                            Object req = chain.getClass().getMethod("request").invoke(chain);
+                            String host = "";
+                            String reqUrl = "";
+                            String reqBodyId = null;
+                            try {
+                                Object httpUrl = req.getClass().getMethod("url").invoke(req);
+                                reqUrl = httpUrl != null ? httpUrl.toString() : "";
+                                Object hObj = httpUrl != null ? httpUrl.getClass().getMethod("host").invoke(httpUrl) : null;
+                                host = hObj != null ? hObj.toString().toLowerCase() : "";
+                            } catch (Throwable ignored) {}
+
+                            Object resp = chain.getClass().getMethod("proceed", req.getClass()).invoke(chain, req);
+
+                            if (host.contains("gql-fed.reddit.com") || host.contains("gql.reddit.com")) {
+                                try {
+                                    int code = (Integer) resp.getClass().getMethod("code").invoke(resp);
+                                    if (code == 200) {
+                                        // Peek decompressed body (max 1 MB) without consuming the real response stream
+                                        Object peeked = resp.getClass().getMethod("peekBody", long.class).invoke(resp, 1048576L);
+                                        if (peeked != null) {
+                                            final String json = (String) peeked.getClass().getMethod("string").invoke(peeked);
+                                            if (json != null && json.length() > 100
+                                                    && (json.contains("\"t1_") || json.contains("\"t3_") || json.contains("comment"))) {
+                                                final String finalUrl = reqUrl;
+                                                EXECUTOR.execute(() -> ingestGqlJson(json, finalUrl));
+                                            }
+                                        }
+                                    }
+                                } catch (Throwable t) {
+                                    Log.w(TAG, "GQL peek err: " + t.getMessage());
+                                }
+                            }
+                            return resp;
+                        }
+                );
+                sInterceptorsByLoader.putIfAbsent(loaderKey, interceptor);
+                interceptor = sInterceptorsByLoader.get(loaderKey);
+            }
+            if (interceptor != null) {
+                Class<?> interceptorCls = Class.forName("okhttp3.Interceptor", false, cl);
+                builder.getClass().getMethod("addInterceptor", interceptorCls).invoke(builder, interceptor);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "installGqlInterceptor err: " + t.getMessage());
+        }
+    }
+
+    private static void ingestGqlJson(String raw, String reqUrl) {
+        try {
+            String trimmed = raw.trim();
+            if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return;
+
+            // Find post IDs referenced in this GQL response (t3_<id>)
+            Matcher pm = POST_ID_PATTERN.matcher(trimmed);
+            String primaryPostId = null;
+            if (pm.find()) {
+                primaryPostId = pm.group(1).toLowerCase();
+            }
+            if (primaryPostId == null) return;
+
+            ThreadData bucket = sGqlThreads.get(primaryPostId);
+            if (bucket == null) bucket = new ThreadData();
+            int beforeComments = bucket.comments.size();
+            Set<String> seenBodies = new java.util.HashSet<>(bucket.comments);
+
+            Object parsed = trimmed.startsWith("{") ? new JSONObject(trimmed) : new JSONArray(trimmed);
+            walkGqlNode(parsed, bucket, seenBodies, primaryPostId, 0);
+
+            int added = bucket.comments.size() - beforeComments;
+            if (added > 0 || (!bucket.title.isEmpty() && !sGqlThreads.containsKey(primaryPostId))) {
+                bucket.commentCount = Math.max(bucket.commentCount, bucket.comments.size());
+                sGqlThreads.put(primaryPostId, bucket);
+                Log.i(TAG, "GQL captured postId=" + primaryPostId
+                        + " title=" + (!bucket.title.isEmpty())
+                        + " comments=" + bucket.comments.size()
+                        + " (+" + added + ")");
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "ingestGqlJson err: " + t.getMessage());
+        }
+    }
+
+    private static void walkGqlNode(Object node, ThreadData out, Set<String> seen, String activePostId, int depth) {
+        if (node == null || depth > 28 || out.comments.size() >= 60) return;
+        if (node instanceof JSONArray) {
+            JSONArray arr = (JSONArray) node;
+            for (int i = 0; i < arr.length() && out.comments.size() < 60; i++) {
+                walkGqlNode(arr.opt(i), out, seen, activePostId, depth + 1);
+            }
+            return;
+        }
+        if (!(node instanceof JSONObject)) return;
+        JSONObject obj = (JSONObject) node;
+
+        String id = obj.optString("id", "");
+        String typeName = obj.optString("__typename", "");
+
+        // Post node
+        if ((id.startsWith("t3_") || "Post".equals(typeName) || "SubredditPost".equals(typeName))) {
+            String title = obj.optString("title", "");
+            if (!title.isEmpty() && out.title.isEmpty()) out.title = title;
+            String cc = obj.optString("commentCount", "");
+            if (!cc.isEmpty()) {
+                try { out.commentCount = Math.max(out.commentCount, Integer.parseInt(cc)); } catch (Throwable ignored) {}
+            } else {
+                int cci = obj.optInt("commentCount", 0);
+                if (cci > out.commentCount) out.commentCount = cci;
+            }
+            JSONObject sub = obj.optJSONObject("subreddit");
+            if (sub != null && out.subreddit.isEmpty()) {
+                String sn = sub.optString("name", "");
+                if (!sn.isEmpty()) out.subreddit = "r/" + sn;
+            }
+            JSONObject content = obj.optJSONObject("content");
+            if (content != null && out.selftext.isEmpty()) {
+                String md = content.optString("markdown", "");
+                if (!md.isEmpty()) out.selftext = md;
+            }
+        }
+
+        // Comment node (Reddit GraphQL uses id="t1_*" or __typename="Comment" with content.markdown)
+        boolean looksLikeComment = id.startsWith("t1_") || "Comment".equals(typeName);
+        if (looksLikeComment) {
+            String text = "";
+            JSONObject content = obj.optJSONObject("content");
+            if (content != null) {
+                text = content.optString("markdown", "");
+                if (text.isEmpty()) text = content.optString("body", "");
+            }
+            if (text.isEmpty()) text = obj.optString("body", "");
+            if (text.isEmpty()) text = obj.optString("text", "");
+            text = text.trim();
+
+            if (text.length() >= 4 && !"[deleted]".equals(text) && !"[removed]".equals(text)) {
+                String author = "";
+                JSONObject ai = obj.optJSONObject("authorInfo");
+                if (ai != null) author = ai.optString("name", "");
+                if (author.isEmpty()) {
+                    JSONObject ao = obj.optJSONObject("author");
+                    if (ao != null) author = ao.optString("name", "");
+                }
+                if (author.isEmpty()) author = obj.optString("authorName", "");
+                if (author.isEmpty()) author = obj.optString("author", "");
+                if (author.startsWith("{")) author = "";
+                if (!"AutoModerator".equalsIgnoreCase(author)) {
+                    int score = obj.optInt("score", obj.optInt("upvoteCount", 0));
+                    String snippet = text.length() > 420 ? text.substring(0, 420) + "..." : text;
+                    String formatted = (author.isEmpty() ? "commenter" : "u/" + author)
+                            + " (" + score + "): " + snippet.replace("\n", " ");
+                    if (!author.isEmpty() && !"[deleted]".equals(author)) out.users.add(author);
+                    // Deduplicate by normalized text content
+                    String dedupKey = snippet.substring(0, Math.min(80, snippet.length())).toLowerCase();
+                    if (seen.add(dedupKey) && seen.add(formatted)) {
+                        out.comments.add(formatted);
+                    }
+                }
+            }
+        }
+
+        // Recurse into children
+        java.util.Iterator<String> keys = obj.keys();
+        while (keys.hasNext() && out.comments.size() < 60) {
+            String k = keys.next();
+            Object v = obj.opt(k);
+            if (v instanceof JSONObject || v instanceof JSONArray) {
+                walkGqlNode(v, out, seen, activePostId, depth + 1);
+            }
         }
     }
 

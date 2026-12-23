@@ -104,5 +104,17 @@ val redditAiTldrPatch = patch(
                 "invoke-static { p0, p1 }, $EXTENSION_CLASS->captureOkHttpClient(Ljava/lang/Object;Ljava/lang/Object;)V"
             )
         }
+        // Hook OkHttpClient$Builder.build() to peek decompressed cf.gql-fed.reddit.com JSON responses
+        // directly in memory (zero extra network requests, zero Cloudflare 403).
+        val clientBuilderClass = runCatching { mutableClassDefBy("Lokhttp3/OkHttpClient\$Builder;") }.getOrNull()
+        if (clientBuilderClass != null) {
+            val buildClientMethod = clientBuilderClass.methods.firstOrNull {
+                it.name == "build" && it.parameters.isEmpty() && it.returnType == "Lokhttp3/OkHttpClient;"
+            }
+            buildClientMethod?.addInstruction(
+                0,
+                "invoke-static { p0 }, $EXTENSION_CLASS->installGqlInterceptor(Ljava/lang/Object;)V"
+            )
+        }
     }
 }
