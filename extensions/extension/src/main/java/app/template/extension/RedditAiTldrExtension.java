@@ -63,13 +63,18 @@ public final class RedditAiTldrExtension {
 
     private static final long CACHE_TTL_MS = 6L * 60L * 60L * 1000L; // 6 hours
     private static final int MAX_PROMPT_CHARS = 12000;
-    private static final String DEFAULT_MODEL = "gemini-4-hydrogen";
-    private static final String FALLBACK_MODEL = "gemini-3.5-flash-lite";
+    private static final String DEFAULT_MODEL = "gemini-helium";
     private static final String[] MODELS = {
+            "gemini-helium",
             "gemini-4-hydrogen",
             "gemini-3.5-flash-lite",
+            "gemma-3-27b-it"
+    };
+    private static final String[] FALLBACK_CHAIN = {
             "gemini-helium",
-            "gemini-3.8-flash"
+            "gemini-4-hydrogen",
+            "gemini-3.5-flash-lite",
+            "gemma-3-27b-it"
     };
 
     private static final String PHONE_API_URL = "http://127.0.0.1:37354/v1/chat/completions";
@@ -360,21 +365,27 @@ public final class RedditAiTldrExtension {
                 String summary = null;
                 String lastErr = null;
 
-                // Try Gemini primary, then fallback, then qwen-phone
+                // Tiered fallback chain: selected model first, then remaining Gemini/Gemma tiers, then local qwen-phone
                 if (!geminiKey.isEmpty()) {
                     String primary = sp.getString(KEY_GEMINI_MODEL, DEFAULT_MODEL);
-                    try {
-                        summary = callGemini(geminiKey, primary, prompt);
-                        modelUsed = primary;
-                    } catch (Exception e) {
-                        lastErr = e.getMessage();
-                        if (!FALLBACK_MODEL.equals(primary)) {
-                            try {
-                                summary = callGemini(geminiKey, FALLBACK_MODEL, prompt);
-                                modelUsed = FALLBACK_MODEL;
-                            } catch (Exception e2) {
-                                lastErr = e2.getMessage();
+                    List<String> chain = new ArrayList<>();
+                    chain.add(primary);
+                    for (String m : FALLBACK_CHAIN) {
+                        if (!chain.contains(m)) chain.add(m);
+                    }
+                    for (int i = 0; i < chain.size(); i++) {
+                        String candidate = chain.get(i);
+                        try {
+                            final String labelModel = candidate;
+                            MAIN.post(() -> loadingView.setText("Drafting recap with " + labelModel + "..."));
+                            summary = callGemini(geminiKey, candidate, prompt);
+                            if (summary != null && !summary.trim().isEmpty()) {
+                                modelUsed = candidate;
+                                break;
                             }
+                        } catch (Exception e) {
+                            lastErr = candidate + ": " + e.getMessage();
+                            Log.w(TAG, "Tier failed: " + lastErr);
                         }
                     }
                 }
@@ -572,14 +583,21 @@ public final class RedditAiTldrExtension {
     private static String callGemini(String apiKey, String model, String prompt) throws Exception {
         String endpoint = "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent";
         JSONObject payload = new JSONObject();
-        payload.put("system_instruction", new JSONObject()
-                .put("parts", new JSONArray().put(new JSONObject().put("text", SYSTEM_PROMPT))));
-        payload.put("contents", new JSONArray().put(new JSONObject()
-                .put("parts", new JSONArray().put(new JSONObject().put("text", prompt)))));
+        if (model.startsWith("gemini-")) {
+            payload.put("system_instruction", new JSONObject()
+                    .put("parts", new JSONArray().put(new JSONObject().put("text", SYSTEM_PROMPT))));
+            payload.put("contents", new JSONArray().put(new JSONObject()
+                    .put("parts", new JSONArray().put(new JSONObject().put("text", prompt)))));
+        } else {
+            payload.put("contents", new JSONArray().put(new JSONObject()
+                    .put("parts", new JSONArray().put(new JSONObject().put("text", SYSTEM_PROMPT + "\n\n---\n\n" + prompt)))));
+        }
 
         JSONObject genCfg = new JSONObject().put("temperature", 0.2);
-        String thinking = "gemini-3.5-flash-lite".equals(model) ? "minimal" : "low";
-        genCfg.put("thinkingConfig", new JSONObject().put("thinkingLevel", thinking));
+        if (model.startsWith("gemini-")) {
+            String thinking = "gemini-3.5-flash-lite".equals(model) ? "minimal" : "low";
+            genCfg.put("thinkingConfig", new JSONObject().put("thinkingLevel", thinking));
+        }
         payload.put("generationConfig", genCfg);
 
         HttpURLConnection conn = (HttpURLConnection) new URL(endpoint).openConnection();
