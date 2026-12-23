@@ -3,6 +3,7 @@ package app.template.patches.reddit
 import app.morphe.patcher.extensions.InstructionExtensions.addInstruction
 import app.morphe.patcher.extensions.InstructionExtensions.addInstructions
 import app.morphe.patcher.extensions.InstructionExtensions.getInstruction
+import app.morphe.patcher.patch.mutableClassDefBy
 import app.morphe.patcher.patch.patch
 import app.morphe.patcher.util.registersUsed
 import app.morphe.patcher.util.smali.ExternalLabel
@@ -67,7 +68,7 @@ val redditAiTldrPatch = patch(
 
         // Hook OkHttp Request$Builder.build() to capture Reddit's in-memory OAuth Bearer token & User-Agent
         // so oauth.reddit.com fetches work from anywhere (even the Home feed) without HTTP 403.
-        val builderClass = mutableClassDefByOrNull("Lokhttp3/Request\$Builder;")
+        val builderClass = runCatching { mutableClassDefBy("Lokhttp3/Request\$Builder;") }.getOrNull()
         if (builderClass != null) {
             val buildMethod = builderClass.methods.firstOrNull {
                 it.name == "build" && it.parameters.isEmpty() && it.returnType == "Lokhttp3/Request;"
