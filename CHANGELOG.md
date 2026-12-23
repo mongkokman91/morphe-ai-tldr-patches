@@ -1,3 +1,9 @@
+## [1.1.0](https://github.com/mongkokman91/morphe-ai-tldr-patches/compare/v1.0.0...v1.1.0) (2026-12-23)
+
+### ✨ New Features
+
+* full-height dialog, 40-comment YouTube recaps with likes+title, Reddit Home Feed Digest ([b0ff6d5](https://github.com/mongkokman91/morphe-ai-tldr-patches/commit/b0ff6d5b13e1a95ebf8a0f5b67955a9eebd067d3))
+
 ## 1.0.0 (2026-12-23)
 
 ### ✨ New Features
