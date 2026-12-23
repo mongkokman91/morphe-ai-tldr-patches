@@ -116,11 +116,25 @@ public final class RedditAiTldrExtension {
                 return false;
             }
             if (context == null || intent == null) return false;
-            if (!Intent.ACTION_SEND.equals(intent.getAction())) return false;
 
-            CharSequence extra = intent.getCharSequenceExtra(Intent.EXTRA_TEXT);
+            Log.i(TAG, "onShare action=" + intent.getAction());
+
+            // Unwrap Intent.ACTION_CHOOSER ("Share via..." often wraps ACTION_SEND inside EXTRA_INTENT)
+            Intent target = intent;
+            if (Intent.ACTION_CHOOSER.equals(intent.getAction())) {
+                @SuppressWarnings("deprecation")
+                Intent inner = intent.getParcelableExtra(Intent.EXTRA_INTENT);
+                if (inner != null) {
+                    target = inner;
+                }
+            }
+            if (!Intent.ACTION_SEND.equals(target.getAction())) return false;
+
+            CharSequence extra = target.getCharSequenceExtra(Intent.EXTRA_TEXT);
+            if (extra == null) extra = intent.getCharSequenceExtra(Intent.EXTRA_TEXT);
             if (extra == null) return false;
             String text = extra.toString();
+            Log.i(TAG, "onShare text=" + (text.length() > 120 ? text.substring(0, 120) : text));
 
             Matcher m = THREAD_PATTERN.matcher(text);
             Matcher shortM = SHORT_PATTERN.matcher(text);
@@ -133,6 +147,7 @@ public final class RedditAiTldrExtension {
             final Activity activity = findActivity(context);
             final Context uiContext = activity != null ? activity : context;
             if (activity == null || activity.isFinishing()) {
+                Log.w(TAG, "onShare: no active Activity found for context=" + context);
                 return false;
             }
 
@@ -179,7 +194,10 @@ public final class RedditAiTldrExtension {
     private static void forwardShare(Activity activity, Intent originalIntent) {
         try {
             bypassOnce = true;
-            activity.startActivity(Intent.createChooser(originalIntent, "Share"));
+            Intent toLaunch = Intent.ACTION_CHOOSER.equals(originalIntent.getAction())
+                    ? originalIntent
+                    : Intent.createChooser(originalIntent, "Share");
+            activity.startActivity(toLaunch);
         } catch (Throwable t) {
             bypassOnce = false;
             Log.e(TAG, "forwardShare failed", t);
