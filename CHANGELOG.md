@@ -1,3 +1,9 @@
+## [1.1.1](https://github.com/mongkokman91/morphe-ai-tldr-patches/compare/v1.1.0...v1.1.1) (2026-12-23)
+
+### 🐛 Bug Fixes
+
+* keep YouTube reopen pill visible with auto-open and scope Reddit Digest to active sub ([fc975f6](https://github.com/mongkokman91/morphe-ai-tldr-patches/commit/fc975f6f436743cfb70257977c21b457c3f762c7))
+
 ## [1.1.0](https://github.com/mongkokman91/morphe-ai-tldr-patches/compare/v1.0.0...v1.1.0) (2026-12-23)
 
 ### ✨ New Features
