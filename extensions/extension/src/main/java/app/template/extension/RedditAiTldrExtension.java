@@ -18,7 +18,10 @@ import android.text.InputType;
 import android.text.Spanned;
 import android.util.Log;
 import android.util.TypedValue;
+import android.view.View;
 import android.view.ViewGroup;
+import android.view.accessibility.AccessibilityNodeInfo;
+import android.webkit.CookieManager;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -156,7 +159,11 @@ public final class RedditAiTldrExtension {
                 return false;
             }
 
-            MAIN.post(() -> showChooserDialog(uiContext, activity, originalIntent, matchedUrl));
+            MAIN.post(() -> {
+                String screenSnapshot = captureScreenText(activity);
+                Log.i(TAG, "Captured screen snapshot len=" + screenSnapshot.length());
+                showChooserDialog(uiContext, activity, originalIntent, matchedUrl, screenSnapshot);
+            });
             return true;
         } catch (Throwable t) {
             Log.e(TAG, "onShare error", t);
@@ -180,14 +187,14 @@ public final class RedditAiTldrExtension {
         return null;
     }
 
-    private static void showChooserDialog(Context uiCtx, Activity activity, Intent originalIntent, String postUrl) {
+    private static void showChooserDialog(Context uiCtx, Activity activity, Intent originalIntent, String postUrl, String screenSnapshot) {
         try {
             new AlertDialog.Builder(uiCtx)
                     .setTitle("AI TL;DR or Share?")
                     .setMessage("Summarize this Reddit thread right here in-app, or share the link normally.")
-                    .setPositiveButton("AI TL;DR", (d, w) -> startRecap(uiCtx, activity, originalIntent, postUrl, false))
+                    .setPositiveButton("AI TL;DR", (d, w) -> startRecap(uiCtx, activity, originalIntent, postUrl, screenSnapshot, false))
                     .setNeutralButton("Settings", (d, w) -> showSettingsDialog(uiCtx, () ->
-                            startRecap(uiCtx, activity, originalIntent, postUrl, false)))
+                            startRecap(uiCtx, activity, originalIntent, postUrl, screenSnapshot, false)))
                     .setNegativeButton("Share normally", (d, w) -> forwardShare(activity, originalIntent))
                     .show();
         } catch (Throwable t) {
@@ -301,7 +308,7 @@ public final class RedditAiTldrExtension {
                 .show();
     }
 
-    private static void startRecap(Context uiCtx, Activity activity, Intent originalIntent, String postUrl, boolean forceRefresh) {
+    private static void startRecap(Context uiCtx, Activity activity, Intent originalIntent, String postUrl, String screenSnapshot, boolean forceRefresh) {
         SharedPreferences sp = prefs(uiCtx);
         String geminiKey = sp.getString(KEY_GEMINI_API, "").trim();
         String phoneKey = sp.getString(KEY_PHONE_KEY, "").trim();
@@ -311,7 +318,7 @@ public final class RedditAiTldrExtension {
                     .setTitle("Setup needed")
                     .setMessage("Add a Gemini Free Tier API key (or pair local qwen-phone) once to summarize threads.")
                     .setPositiveButton("Open Settings", (d, w) -> showSettingsDialog(uiCtx, () ->
-                            startRecap(uiCtx, activity, originalIntent, postUrl, forceRefresh)))
+                            startRecap(uiCtx, activity, originalIntent, postUrl, screenSnapshot, forceRefresh)))
                     .setNegativeButton("Share normally", (d, w) -> forwardShare(activity, originalIntent))
                     .show();
             return;
@@ -335,7 +342,7 @@ public final class RedditAiTldrExtension {
                 String canonicalUrl = resolveCanonicalUrl(postUrl);
                 Matcher idMatcher = THREAD_PATTERN.matcher(canonicalUrl);
                 if (!idMatcher.find()) {
-                    showError(uiCtx, loading, activity, originalIntent, postUrl, "Could not resolve Reddit thread URL.");
+                    showError(uiCtx, loading, activity, originalIntent, postUrl, screenSnapshot, "Could not resolve Reddit thread URL.");
                     return;
                 }
                 String permalink = idMatcher.group(1);
@@ -347,20 +354,36 @@ public final class RedditAiTldrExtension {
                     if (cached != null && (System.currentTimeMillis() - ts) < CACHE_TTL_MS) {
                         MAIN.post(() -> {
                             safeDismiss(loading);
-                            showResultDialog(uiCtx, activity, originalIntent, postUrl, "TL;DR (cached)", cached);
+                            showResultDialog(uiCtx, activity, originalIntent, postUrl, screenSnapshot, "TL;DR (cached)", cached);
                         });
                         return;
                     }
                 }
 
                 MAIN.post(() -> loadingView.setText("Reading comments & drafting recap..."));
-                ThreadData thread = fetchThreadJson(permalink);
-                if (thread == null) {
-                    showError(uiCtx, loading, activity, originalIntent, postUrl, "Could not load thread JSON from Reddit.");
+                String prompt = null;
+                String sourceLabel = "";
+                ThreadData thread = null;
+                try {
+                    thread = fetchThreadJson(permalink);
+                } catch (Exception e) {
+                    Log.w(TAG, "JSON fetch failed: " + e.getMessage());
+                }
+
+                if (thread != null && (!thread.comments.isEmpty() || !thread.title.isEmpty())) {
+                    prompt = buildPrompt(thread);
+                    sourceLabel = thread.commentCount + " comments";
+                } else if (screenSnapshot != null && screenSnapshot.length() > 80) {
+                    Log.i(TAG, "Falling back to on-screen thread snapshot (" + screenSnapshot.length() + " chars)");
+                    prompt = "Thread text captured directly from the open Reddit screen (Reddit blocked unauthenticated JSON fetch):\n\n"
+                            + (screenSnapshot.length() > MAX_PROMPT_CHARS ? screenSnapshot.substring(0, MAX_PROMPT_CHARS) : screenSnapshot);
+                    sourceLabel = "on-screen";
+                } else {
+                    showError(uiCtx, loading, activity, originalIntent, postUrl, screenSnapshot,
+                            "Reddit blocked .json fetch (HTTP 403/login wall) and no thread text was captured from the screen. Open the post first, then tap Share → Share via...");
                     return;
                 }
 
-                String prompt = buildPrompt(thread);
                 String modelUsed = null;
                 String summary = null;
                 String lastErr = null;
@@ -401,13 +424,13 @@ public final class RedditAiTldrExtension {
                 }
 
                 if (summary == null || summary.trim().isEmpty()) {
-                    showError(uiCtx, loading, activity, originalIntent, postUrl,
+                    showError(uiCtx, loading, activity, originalIntent, postUrl, screenSnapshot,
                             "All models failed.\n" + (lastErr != null ? lastErr : "Check API key or qwen-phone."));
                     return;
                 }
 
                 final String finalSummary = summary.trim();
-                final String header = "TL;DR (" + thread.commentCount + " comments) · " + modelUsed;
+                final String header = "TL;DR (" + sourceLabel + ") · " + modelUsed;
                 sp.edit()
                         .putString(KEY_CACHE_PREFIX + threadId, finalSummary)
                         .putLong(KEY_CACHE_TS_PREFIX + threadId, System.currentTimeMillis())
@@ -415,32 +438,32 @@ public final class RedditAiTldrExtension {
 
                 MAIN.post(() -> {
                     safeDismiss(loading);
-                    showResultDialog(uiCtx, activity, originalIntent, postUrl, header, finalSummary);
+                    showResultDialog(uiCtx, activity, originalIntent, postUrl, screenSnapshot, header, finalSummary);
                 });
             } catch (Throwable t) {
                 Log.e(TAG, "Recap failed", t);
-                showError(uiCtx, loading, activity, originalIntent, postUrl, "Error: " + t.getMessage());
+                showError(uiCtx, loading, activity, originalIntent, postUrl, screenSnapshot, "Error: " + t.getMessage());
             }
         });
     }
 
     private static void showError(Context uiCtx, AlertDialog loading, Activity activity,
-                                  Intent originalIntent, String postUrl, String msg) {
+                                  Intent originalIntent, String postUrl, String screenSnapshot, String msg) {
         MAIN.post(() -> {
             safeDismiss(loading);
             new AlertDialog.Builder(uiCtx)
                     .setTitle("AI TL;DR failed")
                     .setMessage(msg)
-                    .setPositiveButton("Retry", (d, w) -> startRecap(uiCtx, activity, originalIntent, postUrl, true))
+                    .setPositiveButton("Retry", (d, w) -> startRecap(uiCtx, activity, originalIntent, postUrl, screenSnapshot, true))
                     .setNeutralButton("Settings", (d, w) -> showSettingsDialog(uiCtx, () ->
-                            startRecap(uiCtx, activity, originalIntent, postUrl, true)))
+                            startRecap(uiCtx, activity, originalIntent, postUrl, screenSnapshot, true)))
                     .setNegativeButton("Share normally", (d, w) -> forwardShare(activity, originalIntent))
                     .show();
         });
     }
 
     private static void showResultDialog(Context uiCtx, Activity activity, Intent originalIntent,
-                                         String postUrl, String title, String markdown) {
+                                         String postUrl, String screenSnapshot, String title, String markdown) {
         ScrollView sv = new ScrollView(uiCtx);
         sv.setLayoutParams(new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -466,7 +489,7 @@ public final class RedditAiTldrExtension {
                         toast(uiCtx, "Copied TL;DR");
                     }
                 })
-                .setNegativeButton("Refresh", (d, w) -> startRecap(uiCtx, activity, originalIntent, postUrl, true))
+                .setNegativeButton("Refresh", (d, w) -> startRecap(uiCtx, activity, originalIntent, postUrl, screenSnapshot, true))
                 .show();
     }
 
@@ -498,14 +521,90 @@ public final class RedditAiTldrExtension {
         return finalUrl;
     }
 
+    private static String captureScreenText(Activity activity) {
+        StringBuilder sb = new StringBuilder();
+        Set<String> seen = new LinkedHashSet<>();
+        try {
+            View root = activity.getWindow() != null ? activity.getWindow().getDecorView() : null;
+            if (root == null) return "";
+            // First traverse Android AccessibilityNodeInfo (picks up Jetpack Compose Semantics too)
+            try {
+                AccessibilityNodeInfo node = root.createAccessibilityNodeInfo();
+                if (node != null) {
+                    collectNodeText(node, seen, sb, 0);
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "AccessibilityNodeInfo walk failed: " + t.getMessage());
+            }
+            // Supplement with classic View/TextView walk
+            collectViewText(root, seen, sb, 0);
+        } catch (Throwable t) {
+            Log.w(TAG, "captureScreenText failed: " + t.getMessage());
+        }
+        return sb.toString().trim();
+    }
+
+    private static void collectNodeText(AccessibilityNodeInfo node, Set<String> seen, StringBuilder sb, int depth) {
+        if (node == null || depth > 40 || sb.length() >= MAX_PROMPT_CHARS) return;
+        CharSequence txt = node.getText();
+        CharSequence desc = node.getContentDescription();
+        if (txt != null) appendLine(txt.toString(), seen, sb);
+        if (desc != null) appendLine(desc.toString(), seen, sb);
+        int count = node.getChildCount();
+        for (int i = 0; i < count && sb.length() < MAX_PROMPT_CHARS; i++) {
+            AccessibilityNodeInfo child = null;
+            try {
+                child = node.getChild(i);
+                if (child != null) collectNodeText(child, seen, sb, depth + 1);
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private static void collectViewText(View v, Set<String> seen, StringBuilder sb, int depth) {
+        if (v == null || depth > 40 || sb.length() >= MAX_PROMPT_CHARS) return;
+        if (v.getVisibility() != View.VISIBLE) return;
+        if (v instanceof TextView) {
+            CharSequence t = ((TextView) v).getText();
+            if (t != null) appendLine(t.toString(), seen, sb);
+        }
+        CharSequence desc = v.getContentDescription();
+        if (desc != null) appendLine(desc.toString(), seen, sb);
+        if (v instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) v;
+            for (int i = 0; i < vg.getChildCount() && sb.length() < MAX_PROMPT_CHARS; i++) {
+                collectViewText(vg.getChildAt(i), seen, sb, depth + 1);
+            }
+        }
+    }
+
+    private static void appendLine(String raw, Set<String> seen, StringBuilder sb) {
+        if (raw == null) return;
+        String t = raw.replaceAll("\\s+", " ").trim();
+        if (t.length() < 3) return;
+        if ("Share".equals(t) || "Reply".equals(t) || "Copy link".equals(t) || "Share via...".equals(t)
+                || "Save".equals(t) || "Download".equals(t) || "Copy image".equals(t)
+                || "Join the conversation".equals(t)) return;
+        if (seen.add(t)) {
+            sb.append(t).append('\n');
+        }
+    }
+
     private static ThreadData fetchThreadJson(String permalink) throws Exception {
         String jsonUrl = "https://www.reddit.com" + permalink.replaceAll("/+$", "") + ".json?limit=50&sort=top&depth=3";
         HttpURLConnection conn = (HttpURLConnection) new URL(jsonUrl).openConnection();
-        conn.setConnectTimeout(10000);
-        conn.setReadTimeout(12000);
-        conn.setRequestProperty("User-Agent", "android:app.morphe.reddit.tldr:v1.0 (by /u/morphe)");
+        conn.setConnectTimeout(6000);
+        conn.setReadTimeout(8000);
+        conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 15; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36");
+        conn.setRequestProperty("Accept", "application/json");
+        try {
+            String cookies = CookieManager.getInstance().getCookie("https://www.reddit.com");
+            if (cookies != null && !cookies.isEmpty()) {
+                conn.setRequestProperty("Cookie", cookies);
+            }
+        } catch (Throwable ignored) {}
         int code = conn.getResponseCode();
         if (code < 200 || code >= 300) {
+            Log.w(TAG, "fetchThreadJson HTTP " + code);
             conn.disconnect();
             return null;
         }
