@@ -66,17 +66,17 @@ public final class RedditAiTldrExtension {
 
     private static final long CACHE_TTL_MS = 6L * 60L * 60L * 1000L; // 6 hours
     private static final int MAX_PROMPT_CHARS = 12000;
-    private static final String DEFAULT_MODEL = "gemini-helium";
+    private static final String DEFAULT_MODEL = "gemini-4-hydrogen";
     private static final String[] MODELS = {
-            "gemini-helium",
             "gemini-4-hydrogen",
             "gemini-3.5-flash-lite",
+            "gemini-helium",
             "gemma-3-27b-it"
     };
     private static final String[] FALLBACK_CHAIN = {
-            "gemini-helium",
             "gemini-4-hydrogen",
             "gemini-3.5-flash-lite",
+            "gemini-helium",
             "gemma-3-27b-it"
     };
 
@@ -95,8 +95,12 @@ public final class RedditAiTldrExtension {
     private static final Pattern DIGITS8 = Pattern.compile("^[0-9]{8}$");
 
     private static final ExecutorService EXECUTOR = Executors.newSingleThreadExecutor();
+    private static final ExecutorService INGEST_EXECUTOR = Executors.newSingleThreadExecutor();
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static volatile boolean bypassOnce = false;
+    private static final java.util.Set<String> sShownPillPosts =
+            java.util.Collections.synchronizedSet(new java.util.HashSet<>());
+    private static volatile android.view.View sActivePill = null;
 
     // In-memory only auth context captured from Reddit's own OkHttp requests to *.reddit.com.
     // Never logged and never persisted to disk.
@@ -745,7 +749,7 @@ public final class RedditAiTldrExtension {
                                             if (json != null && json.length() > 100
                                                     && (json.contains("\"t1_") || json.contains("\"t3_") || json.contains("comment"))) {
                                                 final String finalUrl = reqUrl;
-                                                EXECUTOR.execute(() -> ingestGqlJson(json, finalUrl));
+                                                INGEST_EXECUTOR.execute(() -> ingestGqlJson(json, finalUrl));
                                             }
                                         }
                                     }
@@ -797,6 +801,12 @@ public final class RedditAiTldrExtension {
                         + " title=" + (!bucket.title.isEmpty())
                         + " comments=" + bucket.comments.size()
                         + " (+" + added + ")");
+                // Offer a non-intrusive 1-tap floating TL;DR pill when a real thread finishes loading
+                if (added >= 1 && bucket.comments.size() >= 2 && sShownPillPosts.add(primaryPostId)) {
+                    final String pid = primaryPostId;
+                    final ThreadData snap = bucket;
+                    MAIN.post(() -> showFloatingPill(pid, snap));
+                }
             }
         } catch (Throwable t) {
             Log.w(TAG, "ingestGqlJson err: " + t.getMessage());
@@ -1136,15 +1146,15 @@ public final class RedditAiTldrExtension {
 
         JSONObject genCfg = new JSONObject().put("temperature", 0.2);
         if (model.startsWith("gemini-")) {
-            String thinking = "gemini-3.5-flash-lite".equals(model) ? "minimal" : "low";
+            String thinking = "gemini-4-hydrogen".equals(model) ? "low" : "minimal";
             genCfg.put("thinkingConfig", new JSONObject().put("thinkingLevel", thinking));
         }
         payload.put("generationConfig", genCfg);
 
         HttpURLConnection conn = (HttpURLConnection) new URL(endpoint).openConnection();
         conn.setRequestMethod("POST");
-        conn.setConnectTimeout(10000);
-        conn.setReadTimeout(45000);
+        conn.setConnectTimeout(5000);
+        conn.setReadTimeout(10000);
         conn.setDoOutput(true);
         conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
         conn.setRequestProperty("x-goog-api-key", apiKey);
@@ -1256,6 +1266,92 @@ public final class RedditAiTldrExtension {
         try {
             if (d != null && d.isShowing()) d.dismiss();
         } catch (Throwable ignored) {}
+    }
+
+    private static Activity getTopActivity() {
+        try {
+            Class<?> atCls = Class.forName("android.app.ActivityThread");
+            Object at = atCls.getMethod("currentActivityThread").invoke(null);
+            java.lang.reflect.Field f = atCls.getDeclaredField("mActivities");
+            f.setAccessible(true);
+            Object mapObj = f.get(at);
+            if (!(mapObj instanceof java.util.Map)) return null;
+            for (Object rec : ((java.util.Map<?, ?>) mapObj).values()) {
+                java.lang.reflect.Field pausedF = rec.getClass().getDeclaredField("paused");
+                pausedF.setAccessible(true);
+                if (!pausedF.getBoolean(rec)) {
+                    java.lang.reflect.Field actF = rec.getClass().getDeclaredField("activity");
+                    actF.setAccessible(true);
+                    Object act = actF.get(rec);
+                    if (act instanceof Activity) return (Activity) act;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private static void removeActivePill() {
+        try {
+            View old = sActivePill;
+            sActivePill = null;
+            if (old != null && old.getParent() instanceof ViewGroup) {
+                ((ViewGroup) old.getParent()).removeView(old);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static void showFloatingPill(String postId, ThreadData thread) {
+        try {
+            final Activity act = getTopActivity();
+            if (act == null || act.isFinishing() || act.getWindow() == null) return;
+            SharedPreferences sp = prefs(act);
+            String geminiKey = sp.getString(KEY_GEMINI_API, "").trim();
+            String phoneKey = sp.getString(KEY_PHONE_KEY, "").trim();
+            if (geminiKey.isEmpty() && phoneKey.isEmpty()) return;
+
+            ViewGroup decor = (ViewGroup) act.getWindow().getDecorView();
+            removeActivePill();
+
+            android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
+            bg.setColor(Color.parseColor("#E61A1A1B"));
+            bg.setCornerRadius(dp(act, 24));
+            bg.setStroke(dp(act, 1), Color.parseColor("#FF4500"));
+
+            TextView pill = new TextView(act);
+            pill.setText("⚡ TL;DR (" + thread.comments.size() + ")");
+            pill.setTextColor(Color.WHITE);
+            pill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            pill.setTypeface(null, Typeface.BOLD);
+            pill.setPadding(dp(act, 14), dp(act, 8), dp(act, 14), dp(act, 8));
+            pill.setBackground(bg);
+            pill.setElevation(dp(act, 8));
+
+            android.widget.FrameLayout.LayoutParams lp = new android.widget.FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    android.view.Gravity.BOTTOM | android.view.Gravity.START
+            );
+            lp.leftMargin = dp(act, 16);
+            lp.bottomMargin = dp(act, 118);
+
+            pill.setOnClickListener(v -> {
+                removeActivePill();
+                String fakeUrl = "https://www.reddit.com/r/all/comments/" + postId + "/";
+                startRecap(act, act, new Intent(Intent.ACTION_SEND), fakeUrl, "", false);
+            });
+            pill.setOnLongClickListener(v -> {
+                removeActivePill();
+                return true;
+            });
+
+            decor.addView(pill, lp);
+            sActivePill = pill;
+            MAIN.postDelayed(() -> {
+                if (sActivePill == pill) removeActivePill();
+            }, 18000L);
+        } catch (Throwable t) {
+            Log.w(TAG, "showFloatingPill err: " + t.getMessage());
+        }
     }
 
     private static final class ThreadData {
