@@ -500,33 +500,182 @@ public final class RedditAiTldrExtension {
 
     private static void showResultDialog(Context uiCtx, Activity activity, Intent originalIntent,
                                          String postUrl, String screenSnapshot, String title, String markdown) {
+        int screenH = uiCtx.getResources().getDisplayMetrics().heightPixels;
+        int screenW = uiCtx.getResources().getDisplayMetrics().widthPixels;
+
+        LinearLayout container = new LinearLayout(uiCtx);
+        container.setOrientation(LinearLayout.VERTICAL);
+        android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
+        bg.setColor(Color.parseColor("#18181A"));
+        bg.setCornerRadius(dp(uiCtx, 18));
+        bg.setStroke(dp(uiCtx, 1), Color.parseColor("#333338"));
+        container.setBackground(bg);
+        int pad = dp(uiCtx, 18);
+        container.setPadding(pad, dp(uiCtx, 16), pad, dp(uiCtx, 10));
+
+        TextView hdr = new TextView(uiCtx);
+        hdr.setText(title);
+        hdr.setTextColor(Color.WHITE);
+        hdr.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        hdr.setTypeface(null, Typeface.BOLD);
+        hdr.setPadding(0, 0, 0, dp(uiCtx, 10));
+        container.addView(hdr);
+
         ScrollView sv = new ScrollView(uiCtx);
-        sv.setLayoutParams(new ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-        ));
+        sv.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1.0f));
+        sv.setVerticalScrollBarEnabled(true);
+        sv.setScrollbarFadingEnabled(false);
+
         TextView tv = new TextView(uiCtx);
-        int pad = dp(uiCtx, 20);
-        tv.setPadding(pad, dp(uiCtx, 12), pad, dp(uiCtx, 12));
+        tv.setTextColor(Color.parseColor("#F1F1F4"));
         tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        tv.setLineSpacing(dp(uiCtx, 3), 1.0f);
+        tv.setLineSpacing(dp(uiCtx, 4), 1.1f);
         tv.setTextIsSelectable(true);
+        tv.setPadding(0, dp(uiCtx, 2), dp(uiCtx, 4), dp(uiCtx, 12));
         tv.setText(renderSimpleMarkdown(markdown));
         sv.addView(tv);
+        container.addView(sv);
 
-        new AlertDialog.Builder(uiCtx)
-                .setTitle(title)
-                .setView(sv)
-                .setPositiveButton("Close", null)
-                .setNeutralButton("Copy", (d, w) -> {
-                    ClipboardManager cm = (ClipboardManager) uiCtx.getSystemService(Context.CLIPBOARD_SERVICE);
-                    if (cm != null) {
-                        cm.setPrimaryClip(ClipData.newPlainText("AI TL;DR", markdown));
-                        toast(uiCtx, "Copied TL;DR");
+        final AlertDialog dialog = new AlertDialog.Builder(uiCtx)
+                .setView(container)
+                .create();
+
+        LinearLayout actions = new LinearLayout(uiCtx);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        actions.setGravity(android.view.Gravity.END);
+        actions.setPadding(0, dp(uiCtx, 10), 0, dp(uiCtx, 2));
+
+        if (postUrl != null && !postUrl.isEmpty()) {
+            actions.addView(actionBtn(uiCtx, "Refresh", "#AAAAAA", v -> {
+                safeDismiss(dialog);
+                startRecap(uiCtx, activity, originalIntent, postUrl, screenSnapshot, true);
+            }));
+        }
+        actions.addView(actionBtn(uiCtx, "Copy", "#AAAAAA", v -> {
+            ClipboardManager cm = (ClipboardManager) uiCtx.getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null) {
+                cm.setPrimaryClip(ClipData.newPlainText("AI TL;DR", markdown));
+                toast(uiCtx, "Copied TL;DR");
+            }
+        }));
+        actions.addView(actionBtn(uiCtx, "Digest", "#FF8C52", v -> {
+            safeDismiss(dialog);
+            startFeedDigest(activity != null ? activity : getTopActivity());
+        }));
+        actions.addView(actionBtn(uiCtx, "Close", "#FF4500", v -> safeDismiss(dialog)));
+        container.addView(actions);
+
+        dialog.show();
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setBackgroundDrawableResource(android.R.color.transparent);
+            int maxH = Math.round(screenH * 0.72f);
+            int targetW = Math.round(screenW * 0.94f);
+            dialog.getWindow().setLayout(targetW, maxH);
+        }
+    }
+
+    private static TextView actionBtn(Context ctx, String text, String hex, View.OnClickListener onClick) {
+        TextView b = new TextView(ctx);
+        b.setText(text.toUpperCase());
+        b.setTextColor(Color.parseColor(hex));
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        b.setTypeface(null, Typeface.BOLD);
+        b.setPadding(dp(ctx, 11), dp(ctx, 8), dp(ctx, 11), dp(ctx, 8));
+        b.setOnClickListener(onClick);
+        return b;
+    }
+
+    private static void startFeedDigest(Activity act) {
+        if (act == null || act.isFinishing()) return;
+        SharedPreferences sp = prefs(act);
+        String geminiKey = sp.getString(KEY_GEMINI_API, "").trim();
+        String phoneKey = sp.getString(KEY_PHONE_KEY, "").trim();
+        if (geminiKey.isEmpty() && phoneKey.isEmpty()) {
+            showSettingsDialog(act, () -> startFeedDigest(act));
+            return;
+        }
+        List<ThreadData> snapshot;
+        synchronized (sGqlThreads) {
+            snapshot = new ArrayList<>(sGqlThreads.values());
+        }
+        StringBuilder pb = new StringBuilder();
+        pb.append("Create a crisp, skimmable Reddit Home Feed Digest grouping the most interesting threads below by theme. Highlight consensus/insights from any included comments and note comment counts. Skip fluff.\n\nThreads on feed:\n");
+        int count = 0;
+        for (ThreadData t : snapshot) {
+            if (t.title.isEmpty()) continue;
+            if (pb.length() > MAX_PROMPT_CHARS) break;
+            count++;
+            pb.append(count).append(". ");
+            if (!t.subreddit.isEmpty()) pb.append("[").append(t.subreddit).append("] ");
+            pb.append(t.title).append(" (").append(Math.max(t.commentCount, t.comments.size())).append(" comments)\n");
+            int added = 0;
+            for (String c : t.comments) {
+                if (added++ >= 3) break;
+                pb.append("   - ").append(c.length() > 220 ? c.substring(0, 220) + "..." : c).append('\n');
+            }
+        }
+        if (count == 0) {
+            toast(act, "Scroll the feed once so Reddit loads posts");
+            return;
+        }
+        final int finalCount = count;
+        final String prompt = pb.toString();
+
+        TextView loadingView = new TextView(act);
+        int pad = dp(act, 20);
+        loadingView.setPadding(pad, dp(act, 14), pad, dp(act, 14));
+        loadingView.setText("Drafting digest of " + finalCount + " feed posts...");
+        AlertDialog loading = new AlertDialog.Builder(act)
+                .setTitle("Reddit Feed Digest")
+                .setView(loadingView)
+                .setNegativeButton("Cancel", null)
+                .create();
+        loading.show();
+
+        EXECUTOR.execute(() -> {
+            String modelUsed = null;
+            String summary = null;
+            String lastErr = null;
+            if (!geminiKey.isEmpty()) {
+                String primary = sp.getString(KEY_GEMINI_MODEL, DEFAULT_MODEL);
+                List<String> chain = new ArrayList<>();
+                chain.add(primary);
+                for (String m : FALLBACK_CHAIN) if (!chain.contains(m)) chain.add(m);
+                for (String candidate : chain) {
+                    try {
+                        final String lm = candidate;
+                        MAIN.post(() -> loadingView.setText("Drafting digest with " + lm + "..."));
+                        summary = callGemini(geminiKey, candidate, prompt);
+                        if (summary != null && !summary.trim().isEmpty()) {
+                            modelUsed = candidate;
+                            break;
+                        }
+                    } catch (Exception e) {
+                        lastErr = candidate + ": " + e.getMessage();
                     }
-                })
-                .setNegativeButton("Refresh", (d, w) -> startRecap(uiCtx, activity, originalIntent, postUrl, screenSnapshot, true))
-                .show();
+                }
+            }
+            if ((summary == null || summary.trim().isEmpty()) && HEX48.matcher(phoneKey).matches()) {
+                try {
+                    summary = callQwenPhone(phoneKey, prompt);
+                    modelUsed = "qwen-phone";
+                } catch (Exception e) {
+                    lastErr = (lastErr == null ? "" : lastErr + " | ") + e.getMessage();
+                }
+            }
+            if (summary == null || summary.trim().isEmpty()) {
+                showError(act, loading, act, new Intent(Intent.ACTION_SEND), "", "",
+                        "Digest failed.\n" + (lastErr != null ? lastErr : "Check API key."));
+                return;
+            }
+            final String out = summary.trim();
+            final String hdr = "Feed Digest (" + finalCount + " posts) · " + modelUsed;
+            MAIN.post(() -> {
+                safeDismiss(loading);
+                showResultDialog(act, act, new Intent(Intent.ACTION_SEND), "", "", hdr, out);
+            });
+        });
     }
 
     private static Spanned renderSimpleMarkdown(String md) {
@@ -1325,7 +1474,9 @@ public final class RedditAiTldrExtension {
             bg.setStroke(dp(act, 1), Color.parseColor("#FF4500"));
 
             TextView pill = new TextView(act);
-            pill.setText("⚡ TL;DR (" + thread.comments.size() + ")");
+            int feedCount = sGqlThreads.size();
+            boolean showDigest = feedCount >= 3;
+            pill.setText(showDigest ? "⚡ Digest (" + feedCount + ")" : "⚡ TL;DR (" + thread.comments.size() + ")");
             pill.setTextColor(Color.WHITE);
             pill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
             pill.setTypeface(null, Typeface.BOLD);
@@ -1342,20 +1493,20 @@ public final class RedditAiTldrExtension {
             lp.bottomMargin = dp(act, 118);
 
             pill.setOnClickListener(v -> {
-                removeActivePill();
-                String fakeUrl = "https://www.reddit.com/r/all/comments/" + postId + "/";
-                startRecap(act, act, new Intent(Intent.ACTION_SEND), fakeUrl, "", false);
+                if (showDigest) {
+                    startFeedDigest(act);
+                } else {
+                    String fakeUrl = "https://www.reddit.com/r/all/comments/" + postId + "/";
+                    startRecap(act, act, new Intent(Intent.ACTION_SEND), fakeUrl, "", false);
+                }
             });
             pill.setOnLongClickListener(v -> {
-                removeActivePill();
+                showSettingsDialog(act, null);
                 return true;
             });
 
             decor.addView(pill, lp);
             sActivePill = pill;
-            MAIN.postDelayed(() -> {
-                if (sActivePill == pill) removeActivePill();
-            }, 18000L);
         } catch (Throwable t) {
             Log.w(TAG, "showFloatingPill err: " + t.getMessage());
         }

@@ -64,11 +64,12 @@ public final class YouTubeAiTldrExtension {
     private static final String KEY_GEMINI_MODEL = "gemini_model";
     private static final String KEY_PHONE_KEY = "qwen_phone_key";
     private static final String KEY_AUTO_OPEN = "auto_open_recap";
-    private static final String KEY_CACHE_PREFIX = "cache_";
-    private static final String KEY_CACHE_TS_PREFIX = "cache_ts_";
+    private static final String KEY_CACHE_PREFIX = "cache_v2_";
+    private static final String KEY_CACHE_TS_PREFIX = "cache_v2_ts_";
 
     private static final long CACHE_TTL_MS = 24L * 60L * 60L * 1000L; // 24 hours
-    private static final int MAX_PROMPT_CHARS = 10000;
+    private static final int MAX_PROMPT_CHARS = 14000;
+    private static final int MAX_COMMENTS = 40;
     private static final String DEFAULT_MODEL = "gemini-4-hydrogen";
     private static final String[] MODELS = {
             "gemini-4-hydrogen",
@@ -101,12 +102,14 @@ public final class YouTubeAiTldrExtension {
     private static volatile String sActivePillVideoId = null;
 
     private static final String SYSTEM_PROMPT =
-            "You write ultra-concise, skimmable YouTube comment recaps for people reading on a phone.\n\n" +
+            "You write rich, insightful, easy-to-skim YouTube comment recaps for people reading on a phone.\n\n" +
             "Rules:\n" +
-            "- Use only the supplied Top comments. Never invent facts, timestamps, or steps.\n" +
-            "- Start directly with the most useful specific takeaway from the comments (bold it).\n" +
-            "- Follow with 2-4 crisp bullet points (`- **Topic:** takeaway`) grouping concrete tips, caveats, disagreements, timestamps, or fun trivia.\n" +
-            "- Skip generic reactions ('great video!', 'first!', etc.). No author names needed.";
+            "- Use only the supplied video title and Top comments. Never invent facts, numbers, timestamps, or steps.\n" +
+            "- Skip generic reactions ('great video!', 'first!', 'who is watching in 2026').\n" +
+            "- Prioritize substance: concrete facts, numbers, viewer corrections, disagreements, real-world experiences, practical tips, timestamps, caveats, and standout anecdotes/trivia.\n\n" +
+            "Format (plain text with simple markdown):\n" +
+            "Start with a strong 2-sentence overview & consensus (**bold the core takeaway**).\n" +
+            "Then write 4-6 well-developed bullet points (`- **Theme:** detailed specific points, examples, numbers, or viewer debate`). Give enough detail that the reader learns everything worthwhile from the comments without opening them.";
 
     private YouTubeAiTldrExtension() {}
 
@@ -237,7 +240,11 @@ public final class YouTubeAiTldrExtension {
                     showError(act, loading, videoId, "Comments are disabled or unavailable for this video.");
                     return;
                 }
+                String videoTitle = readVideoTitle();
                 StringBuilder pb = new StringBuilder();
+                if (!videoTitle.isEmpty()) {
+                    pb.append("Video title: ").append(videoTitle).append('\n');
+                }
                 pb.append("YouTube video ID: ").append(videoId).append('\n');
                 pb.append("Top comments (").append(comments.size()).append("):\n");
                 for (String c : comments) {
@@ -309,6 +316,16 @@ public final class YouTubeAiTldrExtension {
         });
     }
 
+    private static String readVideoTitle() {
+        try {
+            Class<?> vi = Class.forName("app.morphe.extension.youtube.patches.VideoInformation");
+            Object t = vi.getMethod("getVideoTitle").invoke(null);
+            return t != null ? t.toString().trim() : "";
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
     private static List<String> fetchTopComments(String videoId) throws Exception {
         List<String> out = new ArrayList<>();
         // Step 1: get comments continuation token from youtubei/v1/next
@@ -322,23 +339,40 @@ public final class YouTubeAiTldrExtension {
         }
         String token = tm.group(1);
 
-        // Step 2: fetch first batch of top comments
-        String req2 = "{\"context\":{\"client\":{\"clientName\":\"WEB\",\"clientVersion\":\""
-                + YT_CLIENT_VERSION + "\",\"hl\":\"en\",\"gl\":\"US\"}},\"continuation\":\"" + token + "\"}";
-        String body2 = postJson(YT_NEXT_URL, req2, 8000, 10000);
-
         Set<String> seen = new LinkedHashSet<>();
-        JSONObject root = new JSONObject(body2);
-        walkCommentPayloads(root, out, seen, 0);
+        // Fetch up to 2 pages (~40 top comments) for much richer, substantive recaps
+        for (int page = 0; page < 2 && token != null && out.size() < MAX_COMMENTS; page++) {
+            String req = "{\"context\":{\"client\":{\"clientName\":\"WEB\",\"clientVersion\":\""
+                    + YT_CLIENT_VERSION + "\",\"hl\":\"en\",\"gl\":\"US\"}},\"continuation\":\"" + token + "\"}";
+            String body = postJson(YT_NEXT_URL, req, 8000, 10000);
+            JSONObject root = new JSONObject(body);
+            walkCommentPayloads(root, out, seen, 0);
+            if (page == 0 && out.size() < MAX_COMMENTS) {
+                token = extractNextContinuationToken(body, token);
+            } else {
+                token = null;
+            }
+        }
         Log.i(TAG, "Fetched " + out.size() + " YouTube comments for " + videoId);
         return out;
     }
 
+    private static String extractNextContinuationToken(String body, String currentToken) {
+        try {
+            Matcher m = Pattern.compile("\"continuationItemRenderer\":\\{.{0,500}\"token\":\"([^\"]{40,})\"").matcher(body);
+            while (m.find()) {
+                String tok = m.group(1);
+                if (!tok.equals(currentToken)) return tok;
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
     private static void walkCommentPayloads(Object node, List<String> out, Set<String> seen, int depth) {
-        if (node == null || depth > 24 || out.size() >= 25) return;
+        if (node == null || depth > 24 || out.size() >= MAX_COMMENTS) return;
         if (node instanceof JSONArray) {
             JSONArray arr = (JSONArray) node;
-            for (int i = 0; i < arr.length() && out.size() < 25; i++) {
+            for (int i = 0; i < arr.length() && out.size() < MAX_COMMENTS; i++) {
                 walkCommentPayloads(arr.opt(i), out, seen, depth + 1);
             }
             return;
@@ -351,15 +385,21 @@ public final class YouTubeAiTldrExtension {
             if (props != null) {
                 JSONObject content = props.optJSONObject("content");
                 String txt = content != null ? content.optString("content", "").trim() : "";
-                if (txt.length() >= 8) {
-                    if (txt.length() > 420) txt = txt.substring(0, 420) + "...";
+                if (txt.length() >= 12) {
+                    if (txt.length() > 600) txt = txt.substring(0, 600) + "...";
                     txt = txt.replaceAll("\\s+", " ");
-                    if (seen.add(txt)) out.add(txt);
+                    String likes = "";
+                    JSONObject toolbar = cep.optJSONObject("toolbar");
+                    if (toolbar != null) {
+                        likes = toolbar.optString("likeCountNotliked", "").trim();
+                    }
+                    String entry = likes.isEmpty() ? txt : "[" + likes + " likes] " + txt;
+                    if (seen.add(txt)) out.add(entry);
                 }
             }
         }
         java.util.Iterator<String> keys = obj.keys();
-        while (keys.hasNext() && out.size() < 25) {
+        while (keys.hasNext() && out.size() < MAX_COMMENTS) {
             String k = keys.next();
             Object v = obj.opt(k);
             if (v instanceof JSONObject || v instanceof JSONArray) {
@@ -525,29 +565,89 @@ public final class YouTubeAiTldrExtension {
     }
 
     private static void showResultDialog(Activity act, String videoId, String title, String markdown) {
+        int screenH = act.getResources().getDisplayMetrics().heightPixels;
+        int screenW = act.getResources().getDisplayMetrics().widthPixels;
+
+        LinearLayout container = new LinearLayout(act);
+        container.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.parseColor("#18181A"));
+        bg.setCornerRadius(dp(act, 18));
+        bg.setStroke(dp(act, 1), Color.parseColor("#333338"));
+        container.setBackground(bg);
+        int pad = dp(act, 18);
+        container.setPadding(pad, dp(act, 16), pad, dp(act, 10));
+
+        TextView hdr = new TextView(act);
+        hdr.setText(title);
+        hdr.setTextColor(Color.WHITE);
+        hdr.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        hdr.setTypeface(null, Typeface.BOLD);
+        hdr.setPadding(0, 0, 0, dp(act, 10));
+        container.addView(hdr);
+
         ScrollView sv = new ScrollView(act);
+        LinearLayout.LayoutParams svLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1.0f);
+        sv.setLayoutParams(svLp);
+        sv.setVerticalScrollBarEnabled(true);
+        sv.setScrollbarFadingEnabled(false);
+
         TextView tv = new TextView(act);
-        int pad = dp(act, 20);
-        tv.setPadding(pad, dp(act, 12), pad, dp(act, 12));
+        tv.setTextColor(Color.parseColor("#F1F1F4"));
         tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        tv.setLineSpacing(dp(act, 3), 1.0f);
+        tv.setLineSpacing(dp(act, 4), 1.1f);
         tv.setTextIsSelectable(true);
+        tv.setPadding(0, dp(act, 2), dp(act, 4), dp(act, 12));
         tv.setText(renderSimpleMarkdown(markdown));
         sv.addView(tv);
+        container.addView(sv);
 
-        new AlertDialog.Builder(act)
-                .setTitle(title)
-                .setView(sv)
-                .setPositiveButton("Close", null)
-                .setNeutralButton("Copy", (d, w) -> {
-                    ClipboardManager cm = (ClipboardManager) act.getSystemService(Context.CLIPBOARD_SERVICE);
-                    if (cm != null) {
-                        cm.setPrimaryClip(ClipData.newPlainText("YouTube AI TL;DR", markdown));
-                        toast(act, "Copied TL;DR");
-                    }
-                })
-                .setNegativeButton("Settings", (d, w) -> showSettingsDialog(act, null))
-                .show();
+        final AlertDialog dialog = new AlertDialog.Builder(act)
+                .setView(container)
+                .create();
+
+        LinearLayout actions = new LinearLayout(act);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        actions.setGravity(Gravity.END);
+        actions.setPadding(0, dp(act, 10), 0, dp(act, 2));
+
+        actions.addView(actionBtn(act, "Refresh", "#AAAAAA", v -> {
+            safeDismiss(dialog);
+            startRecap(act, videoId, true);
+        }));
+        actions.addView(actionBtn(act, "Copy", "#AAAAAA", v -> {
+            ClipboardManager cm = (ClipboardManager) act.getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null) {
+                cm.setPrimaryClip(ClipData.newPlainText("YouTube AI TL;DR", markdown));
+                toast(act, "Copied TL;DR");
+            }
+        }));
+        actions.addView(actionBtn(act, "Settings", "#AAAAAA", v -> {
+            safeDismiss(dialog);
+            showSettingsDialog(act, null);
+        }));
+        actions.addView(actionBtn(act, "Close", "#FF4D4D", v -> safeDismiss(dialog)));
+        container.addView(actions);
+
+        dialog.show();
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setBackgroundDrawableResource(android.R.color.transparent);
+            int maxH = Math.round(screenH * 0.72f);
+            int targetW = Math.round(screenW * 0.94f);
+            dialog.getWindow().setLayout(targetW, maxH);
+        }
+    }
+
+    private static TextView actionBtn(Context ctx, String label, String colorHex, View.OnClickListener onClick) {
+        TextView b = new TextView(ctx);
+        b.setText(label.toUpperCase());
+        b.setTextColor(Color.parseColor(colorHex));
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        b.setTypeface(null, Typeface.BOLD);
+        b.setPadding(dp(ctx, 12), dp(ctx, 8), dp(ctx, 12), dp(ctx, 8));
+        b.setOnClickListener(onClick);
+        return b;
     }
 
     private static Spanned renderSimpleMarkdown(String md) {
