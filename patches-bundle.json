@@ -1,7 +1,7 @@
 {
-  "created_at": "2026-12-23T21:07:28",
-  "description": "## [1.1.1](https://github.com/mongkokman91/morphe-ai-tldr-patches/compare/v1.1.0...v1.1.1) (2026-12-23)\n\n### 🐛 Bug Fixes\n\n* keep YouTube reopen pill visible with auto-open and scope Reddit Digest to active sub ([fc975f6](https://github.com/mongkokman91/morphe-ai-tldr-patches/commit/fc975f6f436743cfb70257977c21b457c3f762c7))",
-  "download_url": "https://github.com/mongkokman91/morphe-ai-tldr-patches/releases/download/v1.1.1/patches-1.1.1.mpp",
+  "created_at": "2026-12-23T21:09:56",
+  "description": "## [1.1.2](https://github.com/mongkokman91/morphe-ai-tldr-patches/compare/v1.1.1...v1.1.2) (2026-12-23)\n\n### 🐛 Bug Fixes\n\n* disable YouTube auto-open popup by default and add Reddit Digest Refresh/Home buttons ([1b84eca](https://github.com/mongkokman91/morphe-ai-tldr-patches/commit/1b84eca963a460f1c3475e5e6e81fd5188449301))",
+  "download_url": "https://github.com/mongkokman91/morphe-ai-tldr-patches/releases/download/v1.1.2/patches-1.1.2.mpp",
   "signature_download_url": "",
-  "version": "1.1.1"
+  "version": "1.1.2"
 }
