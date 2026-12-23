@@ -13,14 +13,13 @@ plugins {
 group = "app.template"
 
 patches {
-    // TODO: Update this section with your project details.
     about {
-        name = "UserXYZ Patches"
-        description = "Patches for apps I like"
-        source = "git@github.com:UserXYZ/morphe-patches.git"
-        author = "Awesome dev"
+        name = "AI TL;DR Patches"
+        description = "Custom Morphe patches adding native AI TL;DR recaps (Gemini + qwen-phone) for Reddit & YouTube"
+        source = "https://github.com/mongkokman91/morphe-ai-tldr-patches.git"
+        author = "mongkokman91"
         contact = "na"
-        website = "na"
+        website = "https://github.com/mongkokman91/morphe-ai-tldr-patches"
         license = "GPLv3"
     }
 }
