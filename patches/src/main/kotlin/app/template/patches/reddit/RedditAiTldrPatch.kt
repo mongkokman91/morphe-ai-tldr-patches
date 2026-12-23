@@ -6,6 +6,7 @@ import app.morphe.patcher.patch.patch
 import app.morphe.patcher.util.registersUsed
 import app.morphe.patcher.util.smali.ExternalLabel
 import app.template.patches.shared.Constants.COMPATIBILITY_REDDIT
+import app.template.patches.shared.Constants.COMPATIBILITY_REDDIT_MORPHE
 
 private const val EXTENSION_CLASS = "Lapp/template/extension/RedditAiTldrExtension;"
 
@@ -15,7 +16,7 @@ val redditAiTldrPatch = patch(
     description = "Adds an in-app AI TL;DR recap sheet when sharing a Reddit thread (supports Gemini Free Tier with fallback and local qwen-phone).",
     default = true
 ) {
-    compatibleWith(COMPATIBILITY_REDDIT)
+    compatibleWith(COMPATIBILITY_REDDIT, COMPATIBILITY_REDDIT_MORPHE)
 
     extendWith("extensions/extension.mpe")
 

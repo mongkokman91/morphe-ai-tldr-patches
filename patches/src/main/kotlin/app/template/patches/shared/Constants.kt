@@ -25,4 +25,21 @@ object Constants {
             )
         )
     )
+    val COMPATIBILITY_REDDIT_MORPHE = Compatibility(
+        name = "Reddit (Morphe clone)",
+        packageName = "com.reddit.frontpage.morphe",
+        apkFileType = ApkFileType.APK,
+        appIconColor = 0xFF4500,
+        targets = listOf(
+            AppTarget(
+                version = "2026.40.0",
+                minSdk = 29
+            ),
+            AppTarget(
+                version = null,
+                minSdk = 29,
+                isExperimental = true
+            )
+        )
+    )
 }
