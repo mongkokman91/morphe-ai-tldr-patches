@@ -1,3 +1,9 @@
+## [1.1.2](https://github.com/mongkokman91/morphe-ai-tldr-patches/compare/v1.1.1...v1.1.2) (2026-12-23)
+
+### 🐛 Bug Fixes
+
+* disable YouTube auto-open popup by default and add Reddit Digest Refresh/Home buttons ([1b84eca](https://github.com/mongkokman91/morphe-ai-tldr-patches/commit/1b84eca963a460f1c3475e5e6e81fd5188449301))
+
 ## [1.1.1](https://github.com/mongkokman91/morphe-ai-tldr-patches/compare/v1.1.0...v1.1.1) (2026-12-23)
 
 ### 🐛 Bug Fixes
