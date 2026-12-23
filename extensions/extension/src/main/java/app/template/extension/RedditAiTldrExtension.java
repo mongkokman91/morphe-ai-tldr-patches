@@ -736,7 +736,14 @@ public final class RedditAiTldrExtension {
                                 host = hObj != null ? hObj.toString().toLowerCase() : "";
                             } catch (Throwable ignored) {}
 
-                            Object resp = chain.getClass().getMethod("proceed", req.getClass()).invoke(chain, req);
+                            Object resp;
+                            try {
+                                resp = chain.getClass().getMethod("proceed", req.getClass()).invoke(chain, req);
+                            } catch (java.lang.reflect.InvocationTargetException ite) {
+                                Throwable cause = ite.getCause();
+                                if (cause != null) throw cause;
+                                throw ite;
+                            }
 
                             if (host.contains("gql-fed.reddit.com") || host.contains("gql.reddit.com")) {
                                 try {
