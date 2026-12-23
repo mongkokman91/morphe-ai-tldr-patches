@@ -64,6 +64,7 @@ public final class YouTubeAiTldrExtension {
     private static final String KEY_GEMINI_MODEL = "gemini_model";
     private static final String KEY_PHONE_KEY = "qwen_phone_key";
     private static final String KEY_AUTO_OPEN = "auto_open_recap";
+    private static final String KEY_MIGRATED_MANUAL_PILL = "migrated_manual_pill_v112";
     private static final String KEY_CACHE_PREFIX = "cache_v2_";
     private static final String KEY_CACHE_TS_PREFIX = "cache_v2_ts_";
 
@@ -137,6 +138,13 @@ public final class YouTubeAiTldrExtension {
                     Activity act = getTopActivity();
                     if (act == null || act.isFinishing() || act.getWindow() == null) return;
                     SharedPreferences sp = prefs(act);
+                    // One-time UX migration: don't hijack newly opened videos with a modal popup.
+                    if (!sp.getBoolean(KEY_MIGRATED_MANUAL_PILL, false)) {
+                        sp.edit()
+                                .putBoolean(KEY_AUTO_OPEN, false)
+                                .putBoolean(KEY_MIGRATED_MANUAL_PILL, true)
+                                .apply();
+                    }
                     String cached = getCachedRecap(sp, vid);
                     boolean hasKey = !sp.getString(KEY_GEMINI_API, "").trim().isEmpty()
                             || !sp.getString(KEY_PHONE_KEY, "").trim().isEmpty();
@@ -169,9 +177,9 @@ public final class YouTubeAiTldrExtension {
             ViewGroup decor = (ViewGroup) act.getWindow().getDecorView();
 
             GradientDrawable bg = new GradientDrawable();
-            bg.setColor(Color.parseColor("#E6141414"));
-            bg.setCornerRadius(dp(act, 22));
-            bg.setStroke(dp(act, 1), Color.parseColor(needsSetup ? "#888888" : "#FF3333"));
+            bg.setColor(Color.parseColor("#CC141414"));
+            bg.setCornerRadius(dp(act, 20));
+            bg.setStroke(dp(act, 1), Color.parseColor(needsSetup ? "#777777" : "#D93838"));
 
             TextView pill = new TextView(act);
             pill.setText(text);
@@ -536,7 +544,7 @@ public final class YouTubeAiTldrExtension {
         phoneInput.setText(sp.getString(KEY_PHONE_KEY, ""));
 
         CheckBox autoBox = new CheckBox(act);
-        autoBox.setText("Auto-open TL;DR when opening a video");
+        autoBox.setText("Auto-open recap popup (interrupts video playback)");
         autoBox.setChecked(sp.getBoolean(KEY_AUTO_OPEN, false));
 
         root.addView(apiLabel);

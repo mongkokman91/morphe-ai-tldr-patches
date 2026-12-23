@@ -554,6 +554,11 @@ public final class RedditAiTldrExtension {
                 safeDismiss(dialog);
                 startRecap(uiCtx, activity, originalIntent, postUrl, screenSnapshot, true);
             }));
+        } else {
+            actions.addView(actionBtn(uiCtx, "Refresh", "#AAAAAA", v -> {
+                safeDismiss(dialog);
+                startFeedDigest(activity != null ? activity : getTopActivity());
+            }));
         }
         actions.addView(actionBtn(uiCtx, "Copy", "#AAAAAA", v -> {
             ClipboardManager cm = (ClipboardManager) uiCtx.getSystemService(Context.CLIPBOARD_SERVICE);
@@ -562,10 +567,22 @@ public final class RedditAiTldrExtension {
                 toast(uiCtx, "Copied TL;DR");
             }
         }));
-        actions.addView(actionBtn(uiCtx, "Digest", "#FF8C52", v -> {
-            safeDismiss(dialog);
-            startFeedDigest(activity != null ? activity : getTopActivity());
-        }));
+        if (postUrl != null && !postUrl.isEmpty()) {
+            actions.addView(actionBtn(uiCtx, "Digest", "#FF8C52", v -> {
+                safeDismiss(dialog);
+                startFeedDigest(activity != null ? activity : getTopActivity());
+            }));
+        } else if (!sCurrentSubreddit.isEmpty()) {
+            actions.addView(actionBtn(uiCtx, "Home", "#FF8C52", v -> {
+                safeDismiss(dialog);
+                sCurrentSubreddit = "";
+                int homeCount = collectDigestThreads("").size();
+                if (homeCount > 0) {
+                    updateFloatingPill("digest", null, "⚡ Digest (" + homeCount + ")");
+                }
+                startFeedDigest(activity != null ? activity : getTopActivity());
+            }));
+        }
         actions.addView(actionBtn(uiCtx, "Close", "#FF4500", v -> safeDismiss(dialog)));
         container.addView(actions);
 
