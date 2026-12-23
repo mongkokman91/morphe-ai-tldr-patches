@@ -90,5 +90,19 @@ val redditAiTldrPatch = patch(
                 }
             }
         }
+        // Hook OkHttpClient.newCall(Request) so we can reuse Reddit's own OkHttpClient (TLS/HTTP2/auth)
+        val clientClass = runCatching { mutableClassDefBy("Lokhttp3/OkHttpClient;") }.getOrNull()
+        if (clientClass != null) {
+            val newCallMethod = clientClass.methods.firstOrNull {
+                it.name == "newCall" &&
+                    it.parameters.size == 1 &&
+                    it.parameters[0].type == "Lokhttp3/Request;" &&
+                    it.returnType == "Lokhttp3/Call;"
+            }
+            newCallMethod?.addInstruction(
+                0,
+                "invoke-static { p0, p1 }, $EXTENSION_CLASS->captureOkHttpClient(Ljava/lang/Object;Ljava/lang/Object;)V"
+            )
+        }
     }
 }

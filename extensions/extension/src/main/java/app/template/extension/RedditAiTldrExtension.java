@@ -105,6 +105,7 @@ public final class RedditAiTldrExtension {
     private static volatile String sCookie = null;
     private static volatile String sLoid = null;
     private static volatile String sSession = null;
+    private static volatile Object sRedditOkHttpClient = null;
     private static volatile long sLastCaptureLogMs = 0L;
 
     private static final String SYSTEM_PROMPT =
@@ -670,6 +671,82 @@ public final class RedditAiTldrExtension {
         }
     }
 
+    /**
+     * Called from Lokhttp3/OkHttpClient;->newCall(Lokhttp3/Request;)Lokhttp3/Call;
+     * Stores the OkHttpClient used for *.reddit.com so our thread fetch reuses Reddit's
+     * own TLS/HTTP2 fingerprint, connection pool, and auth/cookie interceptors.
+     */
+    public static void captureOkHttpClient(Object client, Object request) {
+        if (client == null || request == null) return;
+        try {
+            captureOkHttpRequest(request);
+            if (sRedditOkHttpClient != null) return;
+            Object httpUrl = request.getClass().getMethod("url").invoke(request);
+            if (httpUrl == null) return;
+            Object hostObj = httpUrl.getClass().getMethod("host").invoke(httpUrl);
+            if (hostObj == null) return;
+            String host = hostObj.toString().toLowerCase();
+            if (host.contains("gql-fed.reddit.com") || host.equals("oauth.reddit.com")) {
+                sRedditOkHttpClient = client;
+                Log.i(TAG, "Captured Reddit OkHttpClient for host=" + host);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static ThreadData fetchViaOkHttp(String url, String label) {
+        Object client = sRedditOkHttpClient;
+        if (client == null) return null;
+        Object resp = null;
+        try {
+            ClassLoader cl = client.getClass().getClassLoader();
+            Class<?> reqBuilderCls = Class.forName("okhttp3.Request$Builder", false, cl);
+            Object builder = reqBuilderCls.getDeclaredConstructor().newInstance();
+            reqBuilderCls.getMethod("url", String.class).invoke(builder, url);
+            java.lang.reflect.Method headerM = reqBuilderCls.getMethod("header", String.class, String.class);
+            headerM.invoke(builder, "Accept", "application/json");
+            if (sBearerToken != null && !sBearerToken.isEmpty()) {
+                headerM.invoke(builder, "Authorization", sBearerToken);
+            }
+            if (sUserAgent != null && !sUserAgent.isEmpty()) {
+                headerM.invoke(builder, "User-Agent", sUserAgent);
+            }
+            if (sLoid != null && !sLoid.isEmpty()) {
+                headerM.invoke(builder, "X-Reddit-Loid", sLoid);
+            }
+            if (sSession != null && !sSession.isEmpty()) {
+                headerM.invoke(builder, "X-Reddit-Session", sSession);
+            }
+            Object req = reqBuilderCls.getMethod("build").invoke(builder);
+            Class<?> reqCls = Class.forName("okhttp3.Request", false, cl);
+            Object call = client.getClass().getMethod("newCall", reqCls).invoke(client, req);
+            resp = call.getClass().getMethod("execute").invoke(call);
+            int code = (Integer) resp.getClass().getMethod("code").invoke(resp);
+            Object bodyObj = resp.getClass().getMethod("body").invoke(resp);
+            String body = bodyObj != null ? (String) bodyObj.getClass().getMethod("string").invoke(bodyObj) : "";
+            String trimmed = body.trim();
+            if (code < 200 || code >= 300) {
+                Log.w(TAG, "fetchViaOkHttp [" + label + "] HTTP " + code + " body=" + trimErr(body));
+                return null;
+            }
+            if (!trimmed.startsWith("[") && !trimmed.startsWith("{")) {
+                Log.w(TAG, "fetchViaOkHttp [" + label + "] non-JSON len=" + body.length() + " head=" + trimErr(body));
+                return null;
+            }
+            ThreadData parsed = parseThreadJson(trimmed);
+            if (parsed != null) {
+                Log.i(TAG, "fetchViaOkHttp [" + label + "] OK comments=" + parsed.comments.size() + "/" + parsed.commentCount);
+            }
+            return parsed;
+        } catch (Throwable t) {
+            Log.w(TAG, "fetchViaOkHttp [" + label + "] err: " + t.getMessage());
+            return null;
+        } finally {
+            if (resp instanceof java.io.Closeable) {
+                try { ((java.io.Closeable) resp).close(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
     private static ThreadData fetchThreadJson(String permalink) throws Exception {
         String cleanPath = permalink.replaceAll("/+$", "");
         String[] urls = {
@@ -679,12 +756,22 @@ public final class RedditAiTldrExtension {
         };
         String[] labels = {"oauth.reddit.com", "api.reddit.com", "www.reddit.com"};
 
-        Log.i(TAG, "fetchThreadJson auth state: bearer=" + (sBearerToken != null)
+        Log.i(TAG, "fetchThreadJson auth state: client=" + (sRedditOkHttpClient != null)
+                + " bearer=" + (sBearerToken != null)
                 + " ua=" + (sUserAgent != null)
                 + " cookie=" + (sCookie != null));
 
+        // 1) Preferred: reuse Reddit's own OkHttpClient (same TLS/HTTP2 fingerprint + interceptors)
+        if (sRedditOkHttpClient != null) {
+            for (int i = 0; i < urls.length; i++) {
+                if (i == 0 && sBearerToken == null) continue;
+                ThreadData td = fetchViaOkHttp(urls[i], labels[i]);
+                if (td != null) return td;
+            }
+        }
+
+        // 2) Fallback: HttpURLConnection with captured headers
         for (int i = 0; i < urls.length; i++) {
-            // Skip oauth.reddit.com if no bearer token yet
             if (i == 0 && sBearerToken == null) continue;
             HttpURLConnection conn = null;
             try {
@@ -718,7 +805,9 @@ public final class RedditAiTldrExtension {
 
                 int code = conn.getResponseCode();
                 if (code < 200 || code >= 300) {
-                    Log.w(TAG, "fetchThreadJson [" + labels[i] + "] HTTP " + code);
+                    InputStream es = conn.getErrorStream();
+                    String errBody = es != null ? readAll(es) : "";
+                    Log.w(TAG, "fetchThreadJson [" + labels[i] + "] HTTP " + code + " body=" + trimErr(errBody));
                     continue;
                 }
                 String body = readAll(conn.getInputStream());
