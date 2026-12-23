@@ -98,9 +98,12 @@ public final class RedditAiTldrExtension {
     private static final ExecutorService INGEST_EXECUTOR = Executors.newSingleThreadExecutor();
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static volatile boolean bypassOnce = false;
-    private static final java.util.Set<String> sShownPillPosts =
-            java.util.Collections.synchronizedSet(new java.util.HashSet<>());
     private static volatile android.view.View sActivePill = null;
+    private static volatile String sActivePillLabel = "";
+    private static volatile String sActivePillMode = ""; // "digest" or "post"
+    private static volatile String sActivePillPostId = null;
+    private static volatile String sCurrentSubreddit = "";
+    private static volatile String sLastSinglePostId = null;
 
     // In-memory only auth context captured from Reddit's own OkHttp requests to *.reddit.com.
     // Never logged and never persisted to disk.
@@ -117,7 +120,7 @@ public final class RedditAiTldrExtension {
             java.util.Collections.synchronizedMap(new java.util.LinkedHashMap<String, ThreadData>(32, 0.75f, true) {
                 @Override
                 protected boolean removeEldestEntry(java.util.Map.Entry<String, ThreadData> eldest) {
-                    return size() > 30;
+                    return size() > 60;
                 }
             });
     private static final java.util.Set<Object> sInstrumentedBuilders =
@@ -595,12 +598,12 @@ public final class RedditAiTldrExtension {
             showSettingsDialog(act, () -> startFeedDigest(act));
             return;
         }
-        List<ThreadData> snapshot;
-        synchronized (sGqlThreads) {
-            snapshot = new ArrayList<>(sGqlThreads.values());
-        }
+        final String targetSub = sCurrentSubreddit;
+        List<ThreadData> snapshot = collectDigestThreads(targetSub);
+        String scopeLabel = targetSub.isEmpty() ? "Reddit Home Feed" : targetSub;
         StringBuilder pb = new StringBuilder();
-        pb.append("Create a crisp, skimmable Reddit Home Feed Digest grouping the most interesting threads below by theme. Highlight consensus/insights from any included comments and note comment counts. Skip fluff.\n\nThreads on feed:\n");
+        pb.append("Create a crisp, skimmable ").append(scopeLabel)
+                .append(" Digest grouping the most interesting threads below by theme. Highlight consensus/insights from any included comments and note comment counts. Skip fluff.\n\nThreads on feed:\n");
         int count = 0;
         for (ThreadData t : snapshot) {
             if (t.title.isEmpty()) continue;
@@ -621,13 +624,14 @@ public final class RedditAiTldrExtension {
         }
         final int finalCount = count;
         final String prompt = pb.toString();
+        final String dialogTitle = targetSub.isEmpty() ? "Reddit Feed Digest" : targetSub + " Digest";
 
         TextView loadingView = new TextView(act);
         int pad = dp(act, 20);
         loadingView.setPadding(pad, dp(act, 14), pad, dp(act, 14));
-        loadingView.setText("Drafting digest of " + finalCount + " feed posts...");
+        loadingView.setText("Drafting digest of " + finalCount + " posts...");
         AlertDialog loading = new AlertDialog.Builder(act)
-                .setTitle("Reddit Feed Digest")
+                .setTitle(dialogTitle)
                 .setView(loadingView)
                 .setNegativeButton("Cancel", null)
                 .create();
@@ -670,12 +674,39 @@ public final class RedditAiTldrExtension {
                 return;
             }
             final String out = summary.trim();
-            final String hdr = "Feed Digest (" + finalCount + " posts) · " + modelUsed;
+            final String hdr = (targetSub.isEmpty() ? "Feed Digest" : targetSub + " Digest")
+                    + " (" + finalCount + " posts) · " + modelUsed;
             MAIN.post(() -> {
                 safeDismiss(loading);
                 showResultDialog(act, act, new Intent(Intent.ACTION_SEND), "", "", hdr, out);
             });
         });
+    }
+
+    private static List<ThreadData> collectDigestThreads(String targetSub) {
+        List<ThreadData> all;
+        synchronized (sGqlThreads) {
+            all = new ArrayList<>(sGqlThreads.values());
+        }
+        // Most recent first
+        java.util.Collections.sort(all, (a, b) -> Long.compare(b.updatedAtMs, a.updatedAtMs));
+        List<ThreadData> out = new ArrayList<>();
+        if (targetSub != null && !targetSub.isEmpty()) {
+            for (ThreadData t : all) {
+                if (!t.title.isEmpty() && targetSub.equalsIgnoreCase(t.subreddit)) {
+                    out.add(t);
+                    if (out.size() >= 15) break;
+                }
+            }
+            if (!out.isEmpty()) return out;
+        }
+        for (ThreadData t : all) {
+            if (!t.title.isEmpty()) {
+                out.add(t);
+                if (out.size() >= 15) break;
+            }
+        }
+        return out;
     }
 
     private static Spanned renderSimpleMarkdown(String md) {
@@ -933,48 +964,100 @@ public final class RedditAiTldrExtension {
             String trimmed = raw.trim();
             if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return;
 
-            // Find post IDs referenced in this GQL response (t3_<id>)
             Matcher pm = POST_ID_PATTERN.matcher(trimmed);
-            String primaryPostId = null;
-            if (pm.find()) {
-                primaryPostId = pm.group(1).toLowerCase();
-            }
-            if (primaryPostId == null) return;
-
-            ThreadData bucket = sGqlThreads.get(primaryPostId);
-            if (bucket == null) bucket = new ThreadData();
-            int beforeComments = bucket.comments.size();
-            Set<String> seenBodies = new java.util.HashSet<>(bucket.comments);
+            String fallbackPostId = pm.find() ? pm.group(1).toLowerCase() : null;
 
             Object parsed = trimmed.startsWith("{") ? new JSONObject(trimmed) : new JSONArray(trimmed);
-            walkGqlNode(parsed, bucket, seenBodies, primaryPostId, 0);
+            java.util.Map<String, Integer> touchedComments = new java.util.LinkedHashMap<>();
+            java.util.Set<String> touchedSubs = new java.util.LinkedHashSet<>();
+            java.util.Set<String> titledPosts = new java.util.LinkedHashSet<>();
 
-            int added = bucket.comments.size() - beforeComments;
-            if (added > 0 || (!bucket.title.isEmpty() && !sGqlThreads.containsKey(primaryPostId))) {
-                bucket.commentCount = Math.max(bucket.commentCount, bucket.comments.size());
-                sGqlThreads.put(primaryPostId, bucket);
-                Log.i(TAG, "GQL captured postId=" + primaryPostId
-                        + " title=" + (!bucket.title.isEmpty())
-                        + " comments=" + bucket.comments.size()
-                        + " (+" + added + ")");
-                // Offer a non-intrusive 1-tap floating TL;DR pill when a real thread finishes loading
-                if (added >= 1 && bucket.comments.size() >= 2 && sShownPillPosts.add(primaryPostId)) {
-                    final String pid = primaryPostId;
-                    final ThreadData snap = bucket;
-                    MAIN.post(() -> showFloatingPill(pid, snap));
+            walkGqlNode(parsed, null, fallbackPostId, touchedComments, touchedSubs, titledPosts, 0);
+
+            if (touchedComments.isEmpty() && titledPosts.isEmpty()) return;
+
+            long now = System.currentTimeMillis();
+            int totalAdded = 0;
+            String bestCommentPost = null;
+            int bestCommentAdded = 0;
+            for (java.util.Map.Entry<String, Integer> e : touchedComments.entrySet()) {
+                totalAdded += e.getValue();
+                if (e.getValue() > bestCommentAdded) {
+                    bestCommentAdded = e.getValue();
+                    bestCommentPost = e.getKey();
                 }
+            }
+
+            // Detect whether this GraphQL response is a subreddit feed or mixed Home feed
+            if (titledPosts.size() >= 2 && touchedSubs.size() == 1) {
+                String sub = touchedSubs.iterator().next();
+                if (!sub.equalsIgnoreCase(sCurrentSubreddit)) {
+                    sCurrentSubreddit = sub;
+                    Log.i(TAG, "Switched active subreddit to " + sub);
+                }
+            } else if (titledPosts.size() >= 3 && touchedSubs.size() >= 3) {
+                if (!sCurrentSubreddit.isEmpty()) {
+                    sCurrentSubreddit = "";
+                    Log.i(TAG, "Switched active feed to Home");
+                }
+            }
+
+            Log.i(TAG, "GQL batch posts=" + titledPosts.size()
+                    + " subs=" + touchedSubs.size()
+                    + " commentsAdded=" + totalAdded
+                    + " activeSub=" + (sCurrentSubreddit.isEmpty() ? "HOME" : sCurrentSubreddit));
+
+            // Single-thread comment load -> offer direct TL;DR pill for that thread
+            if (titledPosts.size() <= 1 && bestCommentPost != null && bestCommentAdded >= 2) {
+                ThreadData td = sGqlThreads.get(bestCommentPost);
+                if (td != null && td.comments.size() >= 2) {
+                    td.updatedAtMs = now;
+                    sLastSinglePostId = bestCommentPost;
+                    final String pid = bestCommentPost;
+                    final int cCount = td.comments.size();
+                    MAIN.post(() -> updateFloatingPill("post", pid, "⚡ TL;DR (" + cCount + ")"));
+                    return;
+                }
+            }
+
+            // Feed load (Home or Subreddit) -> dynamically update Digest pill & count
+            final String activeSub = sCurrentSubreddit;
+            List<ThreadData> scoped = collectDigestThreads(activeSub);
+            if (!scoped.isEmpty()) {
+                String label;
+                if (!activeSub.isEmpty()) {
+                    String shortSub = activeSub.length() > 16 ? activeSub.substring(0, 15) + "…" : activeSub;
+                    label = "⚡ " + shortSub + " (" + scoped.size() + ")";
+                } else {
+                    label = "⚡ Digest (" + scoped.size() + ")";
+                }
+                final String finalLabel = label;
+                MAIN.post(() -> updateFloatingPill("digest", null, finalLabel));
             }
         } catch (Throwable t) {
             Log.w(TAG, "ingestGqlJson err: " + t.getMessage());
         }
     }
 
-    private static void walkGqlNode(Object node, ThreadData out, Set<String> seen, String activePostId, int depth) {
-        if (node == null || depth > 28 || out.comments.size() >= 60) return;
+    private static ThreadData getOrCreateThread(String postId) {
+        ThreadData bucket = sGqlThreads.get(postId);
+        if (bucket == null) {
+            bucket = new ThreadData();
+            sGqlThreads.put(postId, bucket);
+        }
+        return bucket;
+    }
+
+    private static void walkGqlNode(Object node, ThreadData activeBucket, String fallbackPostId,
+                                    java.util.Map<String, Integer> touchedComments,
+                                    java.util.Set<String> touchedSubs,
+                                    java.util.Set<String> titledPosts,
+                                    int depth) {
+        if (node == null || depth > 28) return;
         if (node instanceof JSONArray) {
             JSONArray arr = (JSONArray) node;
-            for (int i = 0; i < arr.length() && out.comments.size() < 60; i++) {
-                walkGqlNode(arr.opt(i), out, seen, activePostId, depth + 1);
+            for (int i = 0; i < arr.length(); i++) {
+                walkGqlNode(arr.opt(i), activeBucket, fallbackPostId, touchedComments, touchedSubs, titledPosts, depth + 1);
             }
             return;
         }
@@ -983,64 +1066,90 @@ public final class RedditAiTldrExtension {
 
         String id = obj.optString("id", "");
         String typeName = obj.optString("__typename", "");
+        ThreadData bucket = activeBucket;
 
-        // Post node
-        if ((id.startsWith("t3_") || "Post".equals(typeName) || "SubredditPost".equals(typeName))) {
-            String title = obj.optString("title", "");
-            if (!title.isEmpty() && out.title.isEmpty()) out.title = title;
-            String cc = obj.optString("commentCount", "");
-            if (!cc.isEmpty()) {
-                try { out.commentCount = Math.max(out.commentCount, Integer.parseInt(cc)); } catch (Throwable ignored) {}
-            } else {
-                int cci = obj.optInt("commentCount", 0);
-                if (cci > out.commentCount) out.commentCount = cci;
+        // Each Post / SubredditPost owns its own ThreadData bucket so feed responses aren't collapsed into one post!
+        if (id.startsWith("t3_") || "Post".equals(typeName) || "SubredditPost".equals(typeName)) {
+            String postId = null;
+            if (id.startsWith("t3_") && id.length() >= 8) {
+                postId = id.substring(3).toLowerCase();
+            } else if (fallbackPostId != null && activeBucket == null) {
+                postId = fallbackPostId;
             }
-            JSONObject sub = obj.optJSONObject("subreddit");
-            if (sub != null && out.subreddit.isEmpty()) {
-                String sn = sub.optString("name", "");
-                if (!sn.isEmpty()) out.subreddit = "r/" + sn;
-            }
-            JSONObject content = obj.optJSONObject("content");
-            if (content != null && out.selftext.isEmpty()) {
-                String md = content.optString("markdown", "");
-                if (!md.isEmpty()) out.selftext = md;
+            if (postId != null) {
+                bucket = getOrCreateThread(postId);
+                String title = obj.optString("title", "").trim();
+                if (!title.isEmpty()) {
+                    if (bucket.title.isEmpty()) bucket.title = title;
+                    titledPosts.add(postId);
+                    bucket.updatedAtMs = System.currentTimeMillis();
+                }
+                String cc = obj.optString("commentCount", "");
+                if (!cc.isEmpty()) {
+                    try { bucket.commentCount = Math.max(bucket.commentCount, Integer.parseInt(cc)); } catch (Throwable ignored) {}
+                } else {
+                    int cci = obj.optInt("commentCount", 0);
+                    if (cci > bucket.commentCount) bucket.commentCount = cci;
+                }
+                JSONObject sub = obj.optJSONObject("subreddit");
+                if (sub != null) {
+                    String sn = sub.optString("name", "").trim();
+                    if (!sn.isEmpty()) {
+                        String prefixed = sn.startsWith("r/") ? sn : "r/" + sn;
+                        if (bucket.subreddit.isEmpty()) bucket.subreddit = prefixed;
+                        if (!title.isEmpty()) touchedSubs.add(prefixed);
+                    }
+                }
+                JSONObject content = obj.optJSONObject("content");
+                if (content != null && bucket.selftext.isEmpty()) {
+                    String md = content.optString("markdown", "");
+                    if (!md.isEmpty()) bucket.selftext = md;
+                }
+                // Record fallbackPostId for nested comments under this post
+                fallbackPostId = postId;
             }
         }
 
         // Comment node (Reddit GraphQL uses id="t1_*" or __typename="Comment" with content.markdown)
         boolean looksLikeComment = id.startsWith("t1_") || "Comment".equals(typeName);
-        if (looksLikeComment) {
-            String text = "";
-            JSONObject content = obj.optJSONObject("content");
-            if (content != null) {
-                text = content.optString("markdown", "");
-                if (text.isEmpty()) text = content.optString("body", "");
-            }
-            if (text.isEmpty()) text = obj.optString("body", "");
-            if (text.isEmpty()) text = obj.optString("text", "");
-            text = text.trim();
-
-            if (text.length() >= 4 && !"[deleted]".equals(text) && !"[removed]".equals(text)) {
-                String author = "";
-                JSONObject ai = obj.optJSONObject("authorInfo");
-                if (ai != null) author = ai.optString("name", "");
-                if (author.isEmpty()) {
-                    JSONObject ao = obj.optJSONObject("author");
-                    if (ao != null) author = ao.optString("name", "");
+        if (looksLikeComment && fallbackPostId != null) {
+            ThreadData target = bucket != null ? bucket : getOrCreateThread(fallbackPostId);
+            if (target.comments.size() < 60) {
+                String text = "";
+                JSONObject content = obj.optJSONObject("content");
+                if (content != null) {
+                    text = content.optString("markdown", "");
+                    if (text.isEmpty()) text = content.optString("body", "");
                 }
-                if (author.isEmpty()) author = obj.optString("authorName", "");
-                if (author.isEmpty()) author = obj.optString("author", "");
-                if (author.startsWith("{")) author = "";
-                if (!"AutoModerator".equalsIgnoreCase(author)) {
-                    int score = obj.optInt("score", obj.optInt("upvoteCount", 0));
-                    String snippet = text.length() > 420 ? text.substring(0, 420) + "..." : text;
-                    String formatted = (author.isEmpty() ? "commenter" : "u/" + author)
-                            + " (" + score + "): " + snippet.replace("\n", " ");
-                    if (!author.isEmpty() && !"[deleted]".equals(author)) out.users.add(author);
-                    // Deduplicate by normalized text content
-                    String dedupKey = snippet.substring(0, Math.min(80, snippet.length())).toLowerCase();
-                    if (seen.add(dedupKey) && seen.add(formatted)) {
-                        out.comments.add(formatted);
+                if (text.isEmpty()) text = obj.optString("body", "");
+                if (text.isEmpty()) text = obj.optString("text", "");
+                text = text.trim();
+
+                if (text.length() >= 4 && !"[deleted]".equals(text) && !"[removed]".equals(text)) {
+                    String author = "";
+                    JSONObject ai = obj.optJSONObject("authorInfo");
+                    if (ai != null) author = ai.optString("name", "");
+                    if (author.isEmpty()) {
+                        JSONObject ao = obj.optJSONObject("author");
+                        if (ao != null) author = ao.optString("name", "");
+                    }
+                    if (author.isEmpty()) author = obj.optString("authorName", "");
+                    if (author.isEmpty()) author = obj.optString("author", "");
+                    if (author.startsWith("{")) author = "";
+                    if (!"AutoModerator".equalsIgnoreCase(author)) {
+                        int score = obj.optInt("score", obj.optInt("upvoteCount", 0));
+                        String snippet = text.length() > 420 ? text.substring(0, 420) + "..." : text;
+                        String formatted = (author.isEmpty() ? "commenter" : "u/" + author)
+                                + " (" + score + "): " + snippet.replace("\n", " ");
+                        if (!author.isEmpty() && !"[deleted]".equals(author)) target.users.add(author);
+                        String dedupKey = snippet.substring(0, Math.min(80, snippet.length())).toLowerCase();
+                        if (target.seenKeys.add(dedupKey) && target.seenKeys.add(formatted)) {
+                            target.comments.add(formatted);
+                            target.commentCount = Math.max(target.commentCount, target.comments.size());
+                            target.updatedAtMs = System.currentTimeMillis();
+                            touchedComments.put(fallbackPostId,
+                                    (touchedComments.containsKey(fallbackPostId) ? touchedComments.get(fallbackPostId) : 0) + 1);
+                        }
                     }
                 }
             }
@@ -1048,11 +1157,11 @@ public final class RedditAiTldrExtension {
 
         // Recurse into children
         java.util.Iterator<String> keys = obj.keys();
-        while (keys.hasNext() && out.comments.size() < 60) {
+        while (keys.hasNext()) {
             String k = keys.next();
             Object v = obj.opt(k);
             if (v instanceof JSONObject || v instanceof JSONArray) {
-                walkGqlNode(v, out, seen, activePostId, depth + 1);
+                walkGqlNode(v, bucket, fallbackPostId, touchedComments, touchedSubs, titledPosts, depth + 1);
             }
         }
     }
@@ -1450,13 +1559,14 @@ public final class RedditAiTldrExtension {
         try {
             View old = sActivePill;
             sActivePill = null;
+            sActivePillLabel = "";
             if (old != null && old.getParent() instanceof ViewGroup) {
                 ((ViewGroup) old.getParent()).removeView(old);
             }
         } catch (Throwable ignored) {}
     }
 
-    private static void showFloatingPill(String postId, ThreadData thread) {
+    private static void updateFloatingPill(String mode, String postId, String label) {
         try {
             final Activity act = getTopActivity();
             if (act == null || act.isFinishing() || act.getWindow() == null) return;
@@ -1464,6 +1574,24 @@ public final class RedditAiTldrExtension {
             String geminiKey = sp.getString(KEY_GEMINI_API, "").trim();
             String phoneKey = sp.getString(KEY_PHONE_KEY, "").trim();
             if (geminiKey.isEmpty() && phoneKey.isEmpty()) return;
+
+            View existing = sActivePill;
+            boolean attachedHere = existing != null
+                    && existing.getContext() == act
+                    && existing.getParent() != null
+                    && existing.isAttachedToWindow();
+
+            sActivePillMode = mode;
+            sActivePillPostId = postId;
+
+            if (attachedHere && existing instanceof TextView) {
+                if (!label.equals(sActivePillLabel)) {
+                    ((TextView) existing).setText(label);
+                    sActivePillLabel = label;
+                }
+                existing.bringToFront();
+                return;
+            }
 
             ViewGroup decor = (ViewGroup) act.getWindow().getDecorView();
             removeActivePill();
@@ -1474,9 +1602,7 @@ public final class RedditAiTldrExtension {
             bg.setStroke(dp(act, 1), Color.parseColor("#FF4500"));
 
             TextView pill = new TextView(act);
-            int feedCount = sGqlThreads.size();
-            boolean showDigest = feedCount >= 3;
-            pill.setText(showDigest ? "⚡ Digest (" + feedCount + ")" : "⚡ TL;DR (" + thread.comments.size() + ")");
+            pill.setText(label);
             pill.setTextColor(Color.WHITE);
             pill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
             pill.setTypeface(null, Typeface.BOLD);
@@ -1493,11 +1619,11 @@ public final class RedditAiTldrExtension {
             lp.bottomMargin = dp(act, 118);
 
             pill.setOnClickListener(v -> {
-                if (showDigest) {
-                    startFeedDigest(act);
-                } else {
-                    String fakeUrl = "https://www.reddit.com/r/all/comments/" + postId + "/";
+                if ("post".equals(sActivePillMode) && sActivePillPostId != null) {
+                    String fakeUrl = "https://www.reddit.com/r/all/comments/" + sActivePillPostId + "/";
                     startRecap(act, act, new Intent(Intent.ACTION_SEND), fakeUrl, "", false);
+                } else {
+                    startFeedDigest(act);
                 }
             });
             pill.setOnLongClickListener(v -> {
@@ -1506,9 +1632,13 @@ public final class RedditAiTldrExtension {
             });
 
             decor.addView(pill, lp);
+            pill.bringToFront();
             sActivePill = pill;
+            sActivePillLabel = label;
+            sActivePillMode = mode;
+            sActivePillPostId = postId;
         } catch (Throwable t) {
-            Log.w(TAG, "showFloatingPill err: " + t.getMessage());
+            Log.w(TAG, "updateFloatingPill err: " + t.getMessage());
         }
     }
 
@@ -1518,7 +1648,9 @@ public final class RedditAiTldrExtension {
         String author = "";
         String selftext = "";
         int commentCount = 0;
+        long updatedAtMs = 0L;
         final List<String> comments = new ArrayList<>();
         final Set<String> users = new LinkedHashSet<>();
+        final Set<String> seenKeys = new java.util.HashSet<>();
     }
 }

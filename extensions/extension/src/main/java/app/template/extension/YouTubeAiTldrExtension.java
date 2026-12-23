@@ -100,6 +100,7 @@ public final class YouTubeAiTldrExtension {
     private static volatile String sLastVideoId = null;
     private static volatile View sActivePill = null;
     private static volatile String sActivePillVideoId = null;
+    private static Runnable sPendingPillTask = null;
 
     private static final String SYSTEM_PROMPT =
             "You write rich, insightful, easy-to-skim YouTube comment recaps for people reading on a phone.\n\n" +
@@ -119,30 +120,47 @@ public final class YouTubeAiTldrExtension {
     public static void onVideoId(String videoId) {
         try {
             if (videoId == null || !VIDEO_ID_PATTERN.matcher(videoId).matches()) return;
-            if (videoId.equals(sLastVideoId)) return;
+            final boolean sameVideo = videoId.equals(sLastVideoId);
+            if (sameVideo && isPillAttachedTo(videoId, getTopActivity())) return;
             sLastVideoId = videoId;
-            Log.i(TAG, "onVideoId: " + videoId);
+            if (!sameVideo) Log.i(TAG, "onVideoId: " + videoId);
 
             final String vid = videoId;
-            MAIN.postDelayed(() -> {
-                if (!vid.equals(sLastVideoId)) return;
-                Activity act = getTopActivity();
-                if (act == null || act.isFinishing() || act.getWindow() == null) return;
-                SharedPreferences sp = prefs(act);
-                String cached = getCachedRecap(sp, vid);
-                boolean hasKey = !sp.getString(KEY_GEMINI_API, "").trim().isEmpty()
-                        || !sp.getString(KEY_PHONE_KEY, "").trim().isEmpty();
-                boolean autoOpen = sp.getBoolean(KEY_AUTO_OPEN, false);
-
-                if (autoOpen && hasKey) {
-                    startRecap(act, vid, false);
-                } else {
-                    showPill(act, vid, cached != null ? "⚡ TL;DR ✓" : "⚡ TL;DR", !hasKey);
+            MAIN.post(() -> {
+                if (sPendingPillTask != null) {
+                    MAIN.removeCallbacks(sPendingPillTask);
+                    sPendingPillTask = null;
                 }
-            }, 900L);
+                final Runnable task = () -> {
+                    sPendingPillTask = null;
+                    if (!vid.equals(sLastVideoId)) return;
+                    Activity act = getTopActivity();
+                    if (act == null || act.isFinishing() || act.getWindow() == null) return;
+                    SharedPreferences sp = prefs(act);
+                    String cached = getCachedRecap(sp, vid);
+                    boolean hasKey = !sp.getString(KEY_GEMINI_API, "").trim().isEmpty()
+                            || !sp.getString(KEY_PHONE_KEY, "").trim().isEmpty();
+                    boolean autoOpen = sp.getBoolean(KEY_AUTO_OPEN, false);
+
+                    // Always render the reopen pill so users can reopen after closing auto-opened recaps.
+                    showPill(act, vid, cached != null ? "⚡ TL;DR ✓" : "⚡ TL;DR", !hasKey);
+                    if (!sameVideo && autoOpen && hasKey) {
+                        startRecap(act, vid, false);
+                    }
+                };
+                sPendingPillTask = task;
+                MAIN.postDelayed(task, 900L);
+            });
         } catch (Throwable t) {
             Log.e(TAG, "onVideoId err", t);
         }
+    }
+
+    private static boolean isPillAttachedTo(String videoId, Activity act) {
+        View p = sActivePill;
+        if (p == null || act == null || !videoId.equals(sActivePillVideoId)) return false;
+        if (p.getContext() != act) return false;
+        return p.getParent() != null && p.isAttachedToWindow();
     }
 
     private static void showPill(Activity act, String videoId, String text, boolean needsSetup) {
@@ -185,6 +203,7 @@ public final class YouTubeAiTldrExtension {
             });
 
             decor.addView(pill, lp);
+            pill.bringToFront();
             sActivePill = pill;
             sActivePillVideoId = videoId;
         } catch (Throwable t) {
@@ -631,6 +650,11 @@ public final class YouTubeAiTldrExtension {
         container.addView(actions);
 
         dialog.show();
+        if (videoId.equals(sActivePillVideoId) && sActivePill instanceof TextView) {
+            ((TextView) sActivePill).setText("⚡ TL;DR ✓");
+        } else if (!isPillAttachedTo(videoId, act)) {
+            showPill(act, videoId, "⚡ TL;DR ✓", false);
+        }
         if (dialog.getWindow() != null) {
             dialog.getWindow().setBackgroundDrawableResource(android.R.color.transparent);
             int maxH = Math.round(screenH * 0.72f);
