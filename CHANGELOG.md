@@ -1,3 +1,9 @@
+## [1.1.3](https://github.com/mongkokman91/morphe-ai-tldr-patches/compare/v1.1.2...v1.1.3) (2026-12-23)
+
+### 🐛 Bug Fixes
+
+* **reddit:** eliminate OkHttp Proxy crash via RealCall hook and detect active subreddit from header/t5 ([ad37480](https://github.com/mongkokman91/morphe-ai-tldr-patches/commit/ad37480c689c9db9dc9847e52889a3f1594a233a))
+
 ## [1.1.2](https://github.com/mongkokman91/morphe-ai-tldr-patches/compare/v1.1.1...v1.1.2) (2026-12-23)
 
 ### 🐛 Bug Fixes
