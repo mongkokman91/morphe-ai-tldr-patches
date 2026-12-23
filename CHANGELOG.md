@@ -1,0 +1,21 @@
+## 1.0.0 (2026-12-23)
+
+### ✨ New Features
+
+* add Reddit AI TL;DR v1 custom Morphe patch ([c012793](https://github.com/mongkokman91/morphe-ai-tldr-patches/commit/c012793f9bd3d27c862acb61b58290b942965426))
+* add stock com.google.android.youtube target for AutoMorpheBuilder ([0bef11f](https://github.com/mongkokman91/morphe-ai-tldr-patches/commit/0bef11f6e5876d1cdc528200cdca3685caf67249))
+* add YouTube AI TL;DR patch (VideoInformation hook + youtubei/v1/next + fast 5-tier chain) ([4842899](https://github.com/mongkokman91/morphe-ai-tldr-patches/commit/48428994f03474a80e3b0ee22b7ccef5e834c97a))
+* fast 10s timeouts, gemini-4-hydrogen first, separate ingest pool, floating 1-tap TL;DR pill ([2fcc0f1](https://github.com/mongkokman91/morphe-ai-tldr-patches/commit/2fcc0f126bdf44ee35c2af98687482623b56fe6b))
+* peek decompressed cf.gql-fed.reddit.com comment JSON directly from OkHttp ([1a18626](https://github.com/mongkokman91/morphe-ai-tldr-patches/commit/1a18626ad835f3251aced98b82e448d3b09b13f5))
+* release Reddit & YouTube AI TL;DR patches ([e618568](https://github.com/mongkokman91/morphe-ai-tldr-patches/commit/e618568f584c668fff86689a2d0a9e2e5940a750))
+* tiered fallback chain helium -> hydrogen -> flash-lite -> gemma -> qwen-phone ([36735e1](https://github.com/mongkokman91/morphe-ai-tldr-patches/commit/36735e12d078ab3c624339f0c19759c80d7e138a))
+
+### 🐛 Bug Fixes
+
+* add com.reddit.frontpage.morphe compatibility target ([97149ed](https://github.com/mongkokman91/morphe-ai-tldr-patches/commit/97149ed8014b3a75b2e59b8529d71455780a8855))
+* add CookieManager + on-screen View/Accessibility snapshot fallback when Reddit returns 403 ([113c6b6](https://github.com/mongkokman91/morphe-ai-tldr-patches/commit/113c6b63b2e90f90e314967a356b286534897516))
+* capture Reddit in-memory OkHttp OAuth Bearer token and fetch via oauth.reddit.com ([c9fa409](https://github.com/mongkokman91/morphe-ai-tldr-patches/commit/c9fa409dd0e2c8f62c48060ebda7d1d13c7f9892))
+* reuse Reddit's own OkHttpClient for thread JSON + log 403 body ([7b788a3](https://github.com/mongkokman91/morphe-ai-tldr-patches/commit/7b788a33fd87c28726a61a9388d50ace524af7cf))
+* unwrap Intent.ACTION_CHOOSER in onShare and add diagnostics ([189e21f](https://github.com/mongkokman91/morphe-ai-tldr-patches/commit/189e21f0806de99bb1b60da7c89cc99d76457ac5))
+* unwrap InvocationTargetException in OkHttp proxy interceptor ([3c19af4](https://github.com/mongkokman91/morphe-ai-tldr-patches/commit/3c19af4fecd54a4db6b6246ee402f94cfa30f914))
+* use mutableClassDefBy inside runCatching ([8769395](https://github.com/mongkokman91/morphe-ai-tldr-patches/commit/87693956109f60cf907e7f21fb4dee723858191e))
