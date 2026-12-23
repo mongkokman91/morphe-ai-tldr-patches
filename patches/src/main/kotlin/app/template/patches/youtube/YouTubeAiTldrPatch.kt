@@ -4,6 +4,7 @@ import app.morphe.patcher.extensions.InstructionExtensions.addInstruction
 import app.morphe.patcher.patch.mutableClassDefBy
 import app.morphe.patcher.patch.patch
 import app.template.patches.shared.Constants.COMPATIBILITY_YOUTUBE_MORPHE
+import app.template.patches.shared.Constants.COMPATIBILITY_YOUTUBE_STOCK
 
 private const val EXTENSION_CLASS = "Lapp/template/extension/YouTubeAiTldrExtension;"
 
@@ -13,7 +14,7 @@ val youtubeAiTldrPatch = patch(
     description = "Adds a 1-tap / auto-load AI comment TL;DR pill on YouTube videos (fast 5-tier free Gemini/Gemma/qwen-phone fallback, zero Litho fragility).",
     default = true
 ) {
-    compatibleWith(COMPATIBILITY_YOUTUBE_MORPHE)
+    compatibleWith(COMPATIBILITY_YOUTUBE_STOCK, COMPATIBILITY_YOUTUBE_MORPHE)
 
     extendWith("extensions/extension.mpe")
 

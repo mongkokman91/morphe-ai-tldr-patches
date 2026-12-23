@@ -43,6 +43,24 @@ object Constants {
         )
     )
 
+    val COMPATIBILITY_YOUTUBE_STOCK = Compatibility(
+        name = "YouTube",
+        packageName = "com.google.android.youtube",
+        apkFileType = ApkFileType.APK,
+        appIconColor = 0xFF0000,
+        targets = listOf(
+            AppTarget(
+                version = "21.35.448",
+                minSdk = 26
+            ),
+            AppTarget(
+                version = null,
+                minSdk = 26,
+                isExperimental = true
+            )
+        )
+    )
+
     val COMPATIBILITY_YOUTUBE_MORPHE = Compatibility(
         name = "YouTube (Morphe)",
         packageName = "app.morphe.android.youtube",
