@@ -104,17 +104,32 @@ val redditAiTldrPatch = patch(
                 "invoke-static { p0, p1 }, $EXTENSION_CLASS->captureOkHttpClient(Ljava/lang/Object;Ljava/lang/Object;)V"
             )
         }
-        // Hook OkHttpClient$Builder.build() to peek decompressed cf.gql-fed.reddit.com JSON responses
-        // directly in memory (zero extra network requests, zero Cloudflare 403).
-        val clientBuilderClass = runCatching { mutableClassDefBy("Lokhttp3/OkHttpClient\$Builder;") }.getOrNull()
-        if (clientBuilderClass != null) {
-            val buildClientMethod = clientBuilderClass.methods.firstOrNull {
-                it.name == "build" && it.parameters.isEmpty() && it.returnType == "Lokhttp3/OkHttpClient;"
+        // Hook RealCall.getResponseWithInterceptorChain$okhttp() right before returning okhttp3.Response
+        // to peek decompressed cf.gql-fed.reddit.com JSON in memory (zero java.lang.reflect.Proxy,
+        // zero duplicate interceptors, and zero UndeclaredThrowableException crashes on canceled calls).
+        val realCallClass = runCatching {
+            mutableClassDefBy("Lokhttp3/internal/connection/RealCall;")
+        }.getOrNull()
+        val respMethod = realCallClass?.methods?.firstOrNull {
+            it.parameters.isEmpty() &&
+                it.returnType == "Lokhttp3/Response;" &&
+                it.name.startsWith("getResponseWithInterceptorChain")
+        }
+        val respImpl = respMethod?.implementation
+        if (respImpl != null) {
+            val returnIndices = respImpl.instructions.withIndex()
+                .filter { it.value.opcode == Opcode.RETURN_OBJECT }
+                .map { it.index }
+                .sortedDescending()
+            for (idx in returnIndices) {
+                val reg = (respImpl.instructions.elementAt(idx) as OneRegisterInstruction).registerA
+                val invoke = if (reg >= 16) {
+                    "invoke-static/range { v$reg .. v$reg }, $EXTENSION_CLASS->onOkHttpResponse(Ljava/lang/Object;)V"
+                } else {
+                    "invoke-static { v$reg }, $EXTENSION_CLASS->onOkHttpResponse(Ljava/lang/Object;)V"
+                }
+                respMethod.addInstruction(idx, invoke)
             }
-            buildClientMethod?.addInstruction(
-                0,
-                "invoke-static { p0 }, $EXTENSION_CLASS->installGqlInterceptor(Ljava/lang/Object;)V"
-            )
         }
     }
 }

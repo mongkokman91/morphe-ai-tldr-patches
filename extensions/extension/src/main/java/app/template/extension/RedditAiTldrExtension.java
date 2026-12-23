@@ -128,6 +128,7 @@ public final class RedditAiTldrExtension {
     private static final java.util.concurrent.ConcurrentHashMap<String, Object> sInterceptorsByLoader =
             new java.util.concurrent.ConcurrentHashMap<>();
     private static final Pattern POST_ID_PATTERN = Pattern.compile("t3_([a-z0-9]{5,10})");
+    private static final Pattern SUB_HEADER_PATTERN = Pattern.compile("^(r/[A-Za-z0-9_]{2,25})$");
 
     private static final String SYSTEM_PROMPT =
             "You write clear, skimmable Reddit thread recaps for people reading on a phone.\n\n" +
@@ -895,85 +896,87 @@ public final class RedditAiTldrExtension {
     }
 
     /**
-     * Called at the start of Lokhttp3/OkHttpClient$Builder;->build()Lokhttp3/OkHttpClient;
-     * Attaches a single lightweight application interceptor that peeks decompressed JSON
-     * responses from cf.gql-fed.reddit.com (never consumes the body, zero extra requests).
+     * Called directly from Lokhttp3/internal/connection/RealCall;->getResponseWithInterceptorChain$okhttp()
+     * right before returning okhttp3.Response. Zero Proxy wrapper, zero duplicate interceptors,
+     * and zero UndeclaredThrowableException crashes on canceled requests!
+     */
+    public static void onOkHttpResponse(Object resp) {
+        if (resp == null) return;
+        try {
+            Object req = resp.getClass().getMethod("request").invoke(resp);
+            String host = "";
+            String reqUrl = "";
+            if (req != null) {
+                Object httpUrl = req.getClass().getMethod("url").invoke(req);
+                reqUrl = httpUrl != null ? httpUrl.toString() : "";
+                Object hObj = httpUrl != null ? httpUrl.getClass().getMethod("host").invoke(httpUrl) : null;
+                host = hObj != null ? hObj.toString().toLowerCase() : "";
+            }
+            if (!host.contains("gql-fed.reddit.com") && !host.contains("gql.reddit.com")) return;
+
+            int code = (Integer) resp.getClass().getMethod("code").invoke(resp);
+            if (code != 200) return;
+
+            // Peek decompressed body (max 1 MB) without consuming the real response stream
+            Object peeked = resp.getClass().getMethod("peekBody", long.class).invoke(resp, 1048576L);
+            if (peeked == null) return;
+            final String json = (String) peeked.getClass().getMethod("string").invoke(peeked);
+            if (json != null && json.length() > 100
+                    && (json.contains("\"t1_") || json.contains("\"t3_") || json.contains("comment"))) {
+                final String finalUrl = reqUrl;
+                INGEST_EXECUTOR.execute(() -> ingestGqlJson(json, finalUrl));
+            }
+        } catch (Throwable ignored) {
+            // Never disrupt Reddit's networking
+        }
+    }
+
+    /**
+     * Legacy no-op kept only for backwards compatibility.
      */
     public static void installGqlInterceptor(Object builder) {
-        if (builder == null) return;
+        // Intentionally unused — replaced by RealCall onOkHttpResponse hook.
+    }
+
+    private static String detectHeaderSubredditFromScreen() {
         try {
-            synchronized (sInstrumentedBuilders) {
-                if (!sInstrumentedBuilders.add(builder)) return;
-            }
-            ClassLoader cl = builder.getClass().getClassLoader();
-            if (cl == null) return;
-            String loaderKey = String.valueOf(System.identityHashCode(cl));
-            Object interceptor = sInterceptorsByLoader.get(loaderKey);
-            if (interceptor == null) {
-                final Class<?> interceptorCls = Class.forName("okhttp3.Interceptor", false, cl);
-                interceptor = java.lang.reflect.Proxy.newProxyInstance(
-                        cl,
-                        new Class<?>[]{interceptorCls},
-                        (proxy, method, args) -> {
-                            String mName = method.getName();
-                            if ("equals".equals(mName)) return proxy == args[0];
-                            if ("hashCode".equals(mName)) return System.identityHashCode(proxy);
-                            if ("toString".equals(mName)) return "RedditAiTldrGqlInterceptor";
-                            if (!"intercept".equals(mName) || args == null || args.length != 1) return null;
-
-                            Object chain = args[0];
-                            Object req = chain.getClass().getMethod("request").invoke(chain);
-                            String host = "";
-                            String reqUrl = "";
-                            String reqBodyId = null;
-                            try {
-                                Object httpUrl = req.getClass().getMethod("url").invoke(req);
-                                reqUrl = httpUrl != null ? httpUrl.toString() : "";
-                                Object hObj = httpUrl != null ? httpUrl.getClass().getMethod("host").invoke(httpUrl) : null;
-                                host = hObj != null ? hObj.toString().toLowerCase() : "";
-                            } catch (Throwable ignored) {}
-
-                            Object resp;
-                            try {
-                                resp = chain.getClass().getMethod("proceed", req.getClass()).invoke(chain, req);
-                            } catch (java.lang.reflect.InvocationTargetException ite) {
-                                Throwable cause = ite.getCause();
-                                if (cause != null) throw cause;
-                                throw ite;
-                            }
-
-                            if (host.contains("gql-fed.reddit.com") || host.contains("gql.reddit.com")) {
-                                try {
-                                    int code = (Integer) resp.getClass().getMethod("code").invoke(resp);
-                                    if (code == 200) {
-                                        // Peek decompressed body (max 1 MB) without consuming the real response stream
-                                        Object peeked = resp.getClass().getMethod("peekBody", long.class).invoke(resp, 1048576L);
-                                        if (peeked != null) {
-                                            final String json = (String) peeked.getClass().getMethod("string").invoke(peeked);
-                                            if (json != null && json.length() > 100
-                                                    && (json.contains("\"t1_") || json.contains("\"t3_") || json.contains("comment"))) {
-                                                final String finalUrl = reqUrl;
-                                                INGEST_EXECUTOR.execute(() -> ingestGqlJson(json, finalUrl));
-                                            }
-                                        }
-                                    }
-                                } catch (Throwable t) {
-                                    Log.w(TAG, "GQL peek err: " + t.getMessage());
-                                }
-                            }
-                            return resp;
-                        }
-                );
-                sInterceptorsByLoader.putIfAbsent(loaderKey, interceptor);
-                interceptor = sInterceptorsByLoader.get(loaderKey);
-            }
-            if (interceptor != null) {
-                Class<?> interceptorCls = Class.forName("okhttp3.Interceptor", false, cl);
-                builder.getClass().getMethod("addInterceptor", interceptorCls).invoke(builder, interceptor);
-            }
-        } catch (Throwable t) {
-            Log.w(TAG, "installGqlInterceptor err: " + t.getMessage());
+            Activity act = getTopActivity();
+            if (act == null || act.getWindow() == null) return null;
+            View root = act.getWindow().getDecorView();
+            if (root == null) return null;
+            int maxTopPx = Math.round(act.getResources().getDisplayMetrics().heightPixels * 0.16f);
+            AccessibilityNodeInfo node = root.createAccessibilityNodeInfo();
+            if (node == null) return null;
+            return findTopBarSubreddit(node, maxTopPx, 0);
+        } catch (Throwable ignored) {
+            return null;
         }
+    }
+
+    private static String findTopBarSubreddit(AccessibilityNodeInfo node, int maxBottomPx, int depth) {
+        if (node == null || depth > 14) return null;
+        android.graphics.Rect r = new android.graphics.Rect();
+        node.getBoundsInScreen(r);
+        if (r.top <= maxBottomPx) {
+            CharSequence txt = node.getText();
+            if (txt != null) {
+                String t = txt.toString().trim();
+                if (SUB_HEADER_PATTERN.matcher(t).matches()) return t;
+                if ("Search Reddit".equals(t) || "Home".equals(t) || "Popular".equals(t)) return "";
+            }
+        }
+        int count = node.getChildCount();
+        for (int i = 0; i < count; i++) {
+            AccessibilityNodeInfo child = null;
+            try {
+                child = node.getChild(i);
+                if (child != null) {
+                    String found = findTopBarSubreddit(child, maxBottomPx, depth + 1);
+                    if (found != null) return found;
+                }
+            } catch (Throwable ignored) {}
+        }
+        return null;
     }
 
     private static void ingestGqlJson(String raw, String reqUrl) {
@@ -988,10 +991,29 @@ public final class RedditAiTldrExtension {
             java.util.Map<String, Integer> touchedComments = new java.util.LinkedHashMap<>();
             java.util.Set<String> touchedSubs = new java.util.LinkedHashSet<>();
             java.util.Set<String> titledPosts = new java.util.LinkedHashSet<>();
+            String[] enclosingSub = new String[]{""};
 
-            walkGqlNode(parsed, null, fallbackPostId, touchedComments, touchedSubs, titledPosts, 0);
+            walkGqlNode(parsed, null, fallbackPostId, touchedComments, touchedSubs, titledPosts, enclosingSub, 0);
 
             if (touchedComments.isEmpty() && titledPosts.isEmpty()) return;
+
+            // Backfill subreddit from enclosing Subreddit node or visible top bar when feed posts omit post.subreddit
+            if (titledPosts.size() >= 2 && touchedSubs.isEmpty()) {
+                String inferred = enclosingSub[0];
+                if (inferred == null || inferred.isEmpty()) {
+                    String hdrSub = detectHeaderSubredditFromScreen();
+                    if (hdrSub != null) inferred = hdrSub;
+                }
+                if (inferred != null && !inferred.isEmpty()) {
+                    touchedSubs.add(inferred);
+                    for (String pid : titledPosts) {
+                        ThreadData td = sGqlThreads.get(pid);
+                        if (td != null && td.subreddit.isEmpty()) {
+                            td.subreddit = inferred;
+                        }
+                    }
+                }
+            }
 
             long now = System.currentTimeMillis();
             int totalAdded = 0;
@@ -1012,10 +1034,23 @@ public final class RedditAiTldrExtension {
                     sCurrentSubreddit = sub;
                     Log.i(TAG, "Switched active subreddit to " + sub);
                 }
-            } else if (titledPosts.size() >= 3 && touchedSubs.size() >= 3) {
+            } else if (titledPosts.size() >= 3 && touchedSubs.size() >= 2) {
                 if (!sCurrentSubreddit.isEmpty()) {
                     sCurrentSubreddit = "";
                     Log.i(TAG, "Switched active feed to Home");
+                }
+            } else if (titledPosts.size() >= 1) {
+                String hdrSub = detectHeaderSubredditFromScreen();
+                if (hdrSub != null && hdrSub.isEmpty() && !sCurrentSubreddit.isEmpty()) {
+                    sCurrentSubreddit = "";
+                    Log.i(TAG, "Reset active feed to Home (header)");
+                } else if (hdrSub != null && !hdrSub.isEmpty() && !hdrSub.equalsIgnoreCase(sCurrentSubreddit)) {
+                    sCurrentSubreddit = hdrSub;
+                    for (String pid : titledPosts) {
+                        ThreadData td = sGqlThreads.get(pid);
+                        if (td != null && td.subreddit.isEmpty()) td.subreddit = hdrSub;
+                    }
+                    Log.i(TAG, "Switched active subreddit to " + hdrSub + " (header)");
                 }
             }
 
@@ -1069,12 +1104,13 @@ public final class RedditAiTldrExtension {
                                     java.util.Map<String, Integer> touchedComments,
                                     java.util.Set<String> touchedSubs,
                                     java.util.Set<String> titledPosts,
+                                    String[] enclosingSub,
                                     int depth) {
         if (node == null || depth > 28) return;
         if (node instanceof JSONArray) {
             JSONArray arr = (JSONArray) node;
             for (int i = 0; i < arr.length(); i++) {
-                walkGqlNode(arr.opt(i), activeBucket, fallbackPostId, touchedComments, touchedSubs, titledPosts, depth + 1);
+                walkGqlNode(arr.opt(i), activeBucket, fallbackPostId, touchedComments, touchedSubs, titledPosts, enclosingSub, depth + 1);
             }
             return;
         }
@@ -1084,6 +1120,17 @@ public final class RedditAiTldrExtension {
         String id = obj.optString("id", "");
         String typeName = obj.optString("__typename", "");
         ThreadData bucket = activeBucket;
+
+        // Capture enclosing Subreddit object name (e.g. t5_* or __typename="Subreddit")
+        if ((id.startsWith("t5_") || "Subreddit".equals(typeName) || "SubredditInfo".equals(typeName))
+                && enclosingSub[0].isEmpty()) {
+            String sn = obj.optString("prefixedName", "").trim();
+            if (sn.isEmpty()) sn = obj.optString("displayNamePrefixed", "").trim();
+            if (sn.isEmpty()) sn = obj.optString("name", "").trim();
+            if (!sn.isEmpty()) {
+                enclosingSub[0] = sn.startsWith("r/") ? sn : "r/" + sn;
+            }
+        }
 
         // Each Post / SubredditPost owns its own ThreadData bucket so feed responses aren't collapsed into one post!
         if (id.startsWith("t3_") || "Post".equals(typeName) || "SubredditPost".equals(typeName)) {
@@ -1122,7 +1169,6 @@ public final class RedditAiTldrExtension {
                     String md = content.optString("markdown", "");
                     if (!md.isEmpty()) bucket.selftext = md;
                 }
-                // Record fallbackPostId for nested comments under this post
                 fallbackPostId = postId;
             }
         }
@@ -1178,7 +1224,7 @@ public final class RedditAiTldrExtension {
             String k = keys.next();
             Object v = obj.opt(k);
             if (v instanceof JSONObject || v instanceof JSONArray) {
-                walkGqlNode(v, bucket, fallbackPostId, touchedComments, touchedSubs, titledPosts, depth + 1);
+                walkGqlNode(v, bucket, fallbackPostId, touchedComments, touchedSubs, titledPosts, enclosingSub, depth + 1);
             }
         }
     }
