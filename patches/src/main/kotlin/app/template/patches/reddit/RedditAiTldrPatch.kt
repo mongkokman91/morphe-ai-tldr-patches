@@ -1,5 +1,6 @@
 package app.template.patches.reddit
 
+import app.morphe.patcher.extensions.InstructionExtensions.addInstruction
 import app.morphe.patcher.extensions.InstructionExtensions.addInstructions
 import app.morphe.patcher.extensions.InstructionExtensions.getInstruction
 import app.morphe.patcher.patch.patch
@@ -7,13 +8,15 @@ import app.morphe.patcher.util.registersUsed
 import app.morphe.patcher.util.smali.ExternalLabel
 import app.template.patches.shared.Constants.COMPATIBILITY_REDDIT
 import app.template.patches.shared.Constants.COMPATIBILITY_REDDIT_MORPHE
+import com.android.tools.smali.dexlib2.Opcode
+import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction
 
 private const val EXTENSION_CLASS = "Lapp/template/extension/RedditAiTldrExtension;"
 
 @Suppress("unused")
 val redditAiTldrPatch = patch(
     name = "Reddit AI TL;DR",
-    description = "Adds an in-app AI TL;DR recap sheet when sharing a Reddit thread (supports Gemini Free Tier with fallback and local qwen-phone).",
+    description = "Adds an in-app AI TL;DR recap sheet when sharing a Reddit thread (uses Reddit's own in-memory OAuth session + tiered free Gemini/Gemma/qwen-phone fallback).",
     default = true
 ) {
     compatibleWith(COMPATIBILITY_REDDIT, COMPATIBILITY_REDDIT_MORPHE)
@@ -60,6 +63,31 @@ val redditAiTldrPatch = patch(
 
         check(hookedCount > 0) {
             "Reddit AI TL;DR: could not match any share target handler in this Reddit version."
+        }
+
+        // Hook OkHttp Request$Builder.build() to capture Reddit's in-memory OAuth Bearer token & User-Agent
+        // so oauth.reddit.com fetches work from anywhere (even the Home feed) without HTTP 403.
+        val builderClass = mutableClassDefByOrNull("Lokhttp3/Request\$Builder;")
+        if (builderClass != null) {
+            val buildMethod = builderClass.methods.firstOrNull {
+                it.name == "build" && it.parameters.isEmpty() && it.returnType == "Lokhttp3/Request;"
+            }
+            val impl = buildMethod?.implementation
+            if (impl != null) {
+                val returnIndices = impl.instructions.withIndex()
+                    .filter { it.value.opcode == Opcode.RETURN_OBJECT }
+                    .map { it.index }
+                    .sortedDescending()
+                for (idx in returnIndices) {
+                    val reg = (impl.instructions.elementAt(idx) as OneRegisterInstruction).registerA
+                    val invoke = if (reg >= 16) {
+                        "invoke-static/range { v$reg .. v$reg }, $EXTENSION_CLASS->captureOkHttpRequest(Ljava/lang/Object;)V"
+                    } else {
+                        "invoke-static { v$reg }, $EXTENSION_CLASS->captureOkHttpRequest(Ljava/lang/Object;)V"
+                    }
+                    buildMethod.addInstruction(idx, invoke)
+                }
+            }
         }
     }
 }

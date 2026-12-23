@@ -98,6 +98,15 @@ public final class RedditAiTldrExtension {
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static volatile boolean bypassOnce = false;
 
+    // In-memory only auth context captured from Reddit's own OkHttp requests to *.reddit.com.
+    // Never logged and never persisted to disk.
+    private static volatile String sBearerToken = null;
+    private static volatile String sUserAgent = null;
+    private static volatile String sCookie = null;
+    private static volatile String sLoid = null;
+    private static volatile String sSession = null;
+    private static volatile long sLastCaptureLogMs = 0L;
+
     private static final String SYSTEM_PROMPT =
             "You write clear, skimmable Reddit thread recaps for people reading on a phone.\n\n" +
             "Tone: casual and readable. Never insult or mock anyone.\n\n" +
@@ -589,28 +598,152 @@ public final class RedditAiTldrExtension {
         }
     }
 
-    private static ThreadData fetchThreadJson(String permalink) throws Exception {
-        String jsonUrl = "https://www.reddit.com" + permalink.replaceAll("/+$", "") + ".json?limit=50&sort=top&depth=3";
-        HttpURLConnection conn = (HttpURLConnection) new URL(jsonUrl).openConnection();
-        conn.setConnectTimeout(6000);
-        conn.setReadTimeout(8000);
-        conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 15; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36");
-        conn.setRequestProperty("Accept", "application/json");
+    /**
+     * Called from Lokhttp3/Request$Builder;->build()Lokhttp3/Request; right before returning.
+     * Captures Reddit's in-memory OAuth Bearer token & User-Agent strictly for *.reddit.com requests.
+     */
+    public static void captureOkHttpRequest(Object request) {
+        if (request == null) return;
         try {
-            String cookies = CookieManager.getInstance().getCookie("https://www.reddit.com");
-            if (cookies != null && !cookies.isEmpty()) {
-                conn.setRequestProperty("Cookie", cookies);
-            }
-        } catch (Throwable ignored) {}
-        int code = conn.getResponseCode();
-        if (code < 200 || code >= 300) {
-            Log.w(TAG, "fetchThreadJson HTTP " + code);
-            conn.disconnect();
-            return null;
-        }
-        String body = readAll(conn.getInputStream());
-        conn.disconnect();
+            Object httpUrl = request.getClass().getMethod("url").invoke(request);
+            if (httpUrl == null) return;
+            Object hostObj = httpUrl.getClass().getMethod("host").invoke(httpUrl);
+            if (hostObj == null) return;
+            String host = hostObj.toString().toLowerCase();
+            if (!host.equals("reddit.com") && !host.endsWith(".reddit.com")) return;
 
+            java.lang.reflect.Method headerMethod = request.getClass().getMethod("header", String.class);
+            boolean updated = false;
+
+            Object auth = headerMethod.invoke(request, "Authorization");
+            if (auth != null) {
+                String a = auth.toString();
+                if (a.regionMatches(true, 0, "Bearer ", 0, 7) && a.length() > 20 && !a.equals(sBearerToken)) {
+                    sBearerToken = a;
+                    updated = true;
+                }
+            }
+            Object ua = headerMethod.invoke(request, "User-Agent");
+            if (ua != null) {
+                String u = ua.toString();
+                if (!u.isEmpty() && !u.equals(sUserAgent)) {
+                    sUserAgent = u;
+                    updated = true;
+                }
+            }
+            Object ck = headerMethod.invoke(request, "Cookie");
+            if (ck != null) {
+                String c = ck.toString();
+                if (!c.isEmpty() && !c.equals(sCookie)) {
+                    sCookie = c;
+                    updated = true;
+                }
+            }
+            Object loid = headerMethod.invoke(request, "X-Reddit-Loid");
+            if (loid != null) {
+                String l = loid.toString();
+                if (!l.isEmpty() && !l.equals(sLoid)) {
+                    sLoid = l;
+                    updated = true;
+                }
+            }
+            Object sess = headerMethod.invoke(request, "X-Reddit-Session");
+            if (sess != null) {
+                String s = sess.toString();
+                if (!s.isEmpty() && !s.equals(sSession)) {
+                    sSession = s;
+                    updated = true;
+                }
+            }
+
+            long now = System.currentTimeMillis();
+            if (updated && now - sLastCaptureLogMs > 5000L) {
+                sLastCaptureLogMs = now;
+                Log.i(TAG, "Captured Reddit auth context: host=" + host
+                        + " bearer=" + (sBearerToken != null)
+                        + " ua=" + (sUserAgent != null)
+                        + " cookie=" + (sCookie != null)
+                        + " loid=" + (sLoid != null));
+            }
+        } catch (Throwable ignored) {
+            // Never disrupt Reddit's networking
+        }
+    }
+
+    private static ThreadData fetchThreadJson(String permalink) throws Exception {
+        String cleanPath = permalink.replaceAll("/+$", "");
+        String[] urls = {
+                "https://oauth.reddit.com" + cleanPath + ".json?limit=50&sort=top&depth=3&raw_json=1",
+                "https://api.reddit.com" + cleanPath + "?limit=50&sort=top&depth=3&raw_json=1",
+                "https://www.reddit.com" + cleanPath + ".json?limit=50&sort=top&depth=3&raw_json=1"
+        };
+        String[] labels = {"oauth.reddit.com", "api.reddit.com", "www.reddit.com"};
+
+        Log.i(TAG, "fetchThreadJson auth state: bearer=" + (sBearerToken != null)
+                + " ua=" + (sUserAgent != null)
+                + " cookie=" + (sCookie != null));
+
+        for (int i = 0; i < urls.length; i++) {
+            // Skip oauth.reddit.com if no bearer token yet
+            if (i == 0 && sBearerToken == null) continue;
+            HttpURLConnection conn = null;
+            try {
+                conn = (HttpURLConnection) new URL(urls[i]).openConnection();
+                conn.setInstanceFollowRedirects(true);
+                conn.setConnectTimeout(8000);
+                conn.setReadTimeout(10000);
+                conn.setRequestProperty("Accept", "application/json");
+                if (sUserAgent != null && !sUserAgent.isEmpty()) {
+                    conn.setRequestProperty("User-Agent", sUserAgent);
+                } else {
+                    conn.setRequestProperty("User-Agent", "android:com.reddit.frontpage:v2026.40.0 (by /u/reddit)");
+                }
+                if (sBearerToken != null && !sBearerToken.isEmpty()) {
+                    conn.setRequestProperty("Authorization", sBearerToken);
+                }
+                if (sLoid != null && !sLoid.isEmpty()) {
+                    conn.setRequestProperty("X-Reddit-Loid", sLoid);
+                }
+                if (sSession != null && !sSession.isEmpty()) {
+                    conn.setRequestProperty("X-Reddit-Session", sSession);
+                }
+                if (sCookie != null && !sCookie.isEmpty()) {
+                    conn.setRequestProperty("Cookie", sCookie);
+                } else {
+                    try {
+                        String cm = CookieManager.getInstance().getCookie("https://www.reddit.com");
+                        if (cm != null && !cm.isEmpty()) conn.setRequestProperty("Cookie", cm);
+                    } catch (Throwable ignored) {}
+                }
+
+                int code = conn.getResponseCode();
+                if (code < 200 || code >= 300) {
+                    Log.w(TAG, "fetchThreadJson [" + labels[i] + "] HTTP " + code);
+                    continue;
+                }
+                String body = readAll(conn.getInputStream());
+                String trimmed = body.trim();
+                if (!trimmed.startsWith("[") && !trimmed.startsWith("{")) {
+                    Log.w(TAG, "fetchThreadJson [" + labels[i] + "] HTTP " + code + " non-JSON len=" + body.length());
+                    continue;
+                }
+                ThreadData parsed = parseThreadJson(trimmed);
+                if (parsed != null) {
+                    Log.i(TAG, "fetchThreadJson [" + labels[i] + "] OK comments=" + parsed.comments.size() + "/" + parsed.commentCount);
+                    return parsed;
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "fetchThreadJson [" + labels[i] + "] err: " + t.getMessage());
+            } finally {
+                if (conn != null) {
+                    try { conn.disconnect(); } catch (Throwable ignored) {}
+                }
+            }
+        }
+        return null;
+    }
+
+    private static ThreadData parseThreadJson(String body) throws Exception {
         JSONArray root = new JSONArray(body);
         JSONObject post = root.getJSONObject(0).getJSONObject("data")
                 .getJSONArray("children").getJSONObject(0).getJSONObject("data");
