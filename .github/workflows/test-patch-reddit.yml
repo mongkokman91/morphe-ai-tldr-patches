@@ -1,6 +1,13 @@
 name: Test Patch Reddit APK
 
 on:
+  push:
+    branches:
+      - 'feat/**'
+    paths:
+      - 'patches/**'
+      - 'extensions/**'
+      - '.github/workflows/test-patch-reddit.yml'
   workflow_dispatch:
 
 jobs:
