@@ -1,3 +1,9 @@
+## [1.1.4](https://github.com/mongkokman91/morphe-ai-tldr-patches/compare/v1.1.3...v1.1.4) (2026-12-24)
+
+### 🐛 Bug Fixes
+
+* enrich Reddit digest with post bodies and live GQL comments, add transparency metadata and Info diagnostics, fix markdown and scrollbar padding ([c39cc2d](https://github.com/mongkokman91/morphe-ai-tldr-patches/commit/c39cc2d5472ea1b624b81e001eeee2ffe8d763b2))
+
 ## [1.1.3](https://github.com/mongkokman91/morphe-ai-tldr-patches/compare/v1.1.2...v1.1.3) (2026-12-23)
 
 ### 🐛 Bug Fixes
