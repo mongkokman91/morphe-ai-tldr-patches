@@ -1,3 +1,9 @@
+## [1.1.5](https://github.com/mongkokman91/morphe-ai-tldr-patches/compare/v1.1.4...v1.1.5) (2026-12-24)
+
+### 🐛 Bug Fixes
+
+* join all non-thought Gemini parts, reject truncated outputs, bump hydrogen timeout to 15s, reset YT cache to v3 ([2571037](https://github.com/mongkokman91/morphe-ai-tldr-patches/commit/2571037a5dee2581c954f399a4c1e1cea4bd58ef))
+
 ## [1.1.4](https://github.com/mongkokman91/morphe-ai-tldr-patches/compare/v1.1.3...v1.1.4) (2026-12-24)
 
 ### 🐛 Bug Fixes
