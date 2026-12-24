@@ -57,6 +57,7 @@ import java.util.regex.Pattern;
 @SuppressWarnings("unused")
 public final class RedditAiTldrExtension {
     private static final String TAG = "RedditAiTldr";
+    private static final String PATCH_VERSION = "v1.1.4";
     private static final String PREFS = "morphe_reddit_ai_tldr";
     private static final String KEY_GEMINI_API = "gemini_api_key";
     private static final String KEY_GEMINI_MODEL = "gemini_model";
@@ -103,7 +104,16 @@ public final class RedditAiTldrExtension {
     private static volatile String sActivePillMode = ""; // "digest" or "post"
     private static volatile String sActivePillPostId = null;
     private static volatile String sCurrentSubreddit = "";
+    private static volatile String sCurrentSearchQuery = "";
     private static volatile String sLastSinglePostId = null;
+
+    // Live transparency / diagnostics state (never contains API keys or tokens!)
+    private static volatile String sLastRunSummary = "No recap run yet.";
+    private static volatile String sLastGqlInfo = "Waiting for Reddit feed traffic...";
+    private static volatile String sCommentGqlUrl = null;
+    private static volatile String sCommentGqlBodyTemplate = null;
+    private static volatile String sCommentGqlTargetId = null;
+    private static volatile String sCommentGqlStatus = "Not captured yet (open any post once)";
 
     // In-memory only auth context captured from Reddit's own OkHttp requests to *.reddit.com.
     // Never logged and never persisted to disk.
@@ -386,7 +396,8 @@ public final class RedditAiTldrExtension {
                     if (cached != null && (System.currentTimeMillis() - ts) < CACHE_TTL_MS) {
                         MAIN.post(() -> {
                             safeDismiss(loading);
-                            showResultDialog(uiCtx, activity, originalIntent, postUrl, screenSnapshot, "TL;DR (cached)", cached);
+                            showResultDialog(uiCtx, activity, originalIntent, postUrl, screenSnapshot,
+                                    "TL;DR (cached)", "Source: 6h on-device cache · thread " + threadId, cached);
                         });
                         return;
                     }
@@ -428,6 +439,8 @@ public final class RedditAiTldrExtension {
                 String summary = null;
                 String lastErr = null;
 
+                final long startMs = System.currentTimeMillis();
+                final List<String> tierLog = new ArrayList<>();
                 // Tiered fallback chain: selected model first, then remaining Gemini/Gemma tiers, then local qwen-phone
                 if (!geminiKey.isEmpty()) {
                     String primary = sp.getString(KEY_GEMINI_MODEL, DEFAULT_MODEL);
@@ -440,7 +453,10 @@ public final class RedditAiTldrExtension {
                         String candidate = chain.get(i);
                         try {
                             final String labelModel = candidate;
-                            MAIN.post(() -> loadingView.setText("Drafting recap with " + labelModel + "..."));
+                            final String attemptNote = tierLog.isEmpty()
+                                    ? "Sending " + sourceLabel + " to " + labelModel + "..."
+                                    : tierLog.get(tierLog.size() - 1) + "\nTrying " + labelModel + "...";
+                            MAIN.post(() -> loadingView.setText(attemptNote));
                             summary = callGemini(geminiKey, candidate, prompt);
                             if (summary != null && !summary.trim().isEmpty()) {
                                 modelUsed = candidate;
@@ -448,6 +464,7 @@ public final class RedditAiTldrExtension {
                             }
                         } catch (Exception e) {
                             lastErr = candidate + ": " + e.getMessage();
+                            tierLog.add(candidate + " failed (" + shortErr(e.getMessage()) + ")");
                             Log.w(TAG, "Tier failed: " + lastErr);
                         }
                     }
@@ -460,17 +477,25 @@ public final class RedditAiTldrExtension {
                         modelUsed = "qwen-phone";
                     } catch (Exception e) {
                         lastErr = (lastErr == null ? "" : lastErr + " | ") + "qwen-phone: " + e.getMessage();
+                        tierLog.add("qwen-phone failed (" + shortErr(e.getMessage()) + ")");
                     }
                 }
 
                 if (summary == null || summary.trim().isEmpty()) {
+                    sLastRunSummary = "Thread TL;DR failed: " + (lastErr != null ? lastErr : "no key");
                     showError(uiCtx, loading, activity, originalIntent, postUrl, screenSnapshot,
                             "All models failed.\n" + (lastErr != null ? lastErr : "Check API key or qwen-phone."));
                     return;
                 }
 
                 final String finalSummary = summary.trim();
-                final String header = "TL;DR (" + sourceLabel + ") · " + modelUsed;
+                final String elapsed = String.format(java.util.Locale.US, "%.1fs", (System.currentTimeMillis() - startMs) / 1000.0);
+                final String header = "TL;DR (" + sourceLabel + ")";
+                final String metaLine = "Source: " + sourceLabel
+                        + (thread != null && !thread.selftext.isEmpty() ? " + post body" : "")
+                        + " · Model: " + modelUsed + " · " + elapsed
+                        + (!tierLog.isEmpty() ? " · Fallback from " + String.join(", ", tierLog) : "");
+                sLastRunSummary = header + "\n" + metaLine;
                 sp.edit()
                         .putString(KEY_CACHE_PREFIX + threadId, finalSummary)
                         .putLong(KEY_CACHE_TS_PREFIX + threadId, System.currentTimeMillis())
@@ -478,7 +503,7 @@ public final class RedditAiTldrExtension {
 
                 MAIN.post(() -> {
                     safeDismiss(loading);
-                    showResultDialog(uiCtx, activity, originalIntent, postUrl, screenSnapshot, header, finalSummary);
+                    showResultDialog(uiCtx, activity, originalIntent, postUrl, screenSnapshot, header, metaLine, finalSummary);
                 });
             } catch (Throwable t) {
                 Log.e(TAG, "Recap failed", t);
@@ -503,7 +528,7 @@ public final class RedditAiTldrExtension {
     }
 
     private static void showResultDialog(Context uiCtx, Activity activity, Intent originalIntent,
-                                         String postUrl, String screenSnapshot, String title, String markdown) {
+                                         String postUrl, String screenSnapshot, String title, String metaLine, String markdown) {
         int screenH = uiCtx.getResources().getDisplayMetrics().heightPixels;
         int screenW = uiCtx.getResources().getDisplayMetrics().widthPixels;
 
@@ -522,8 +547,19 @@ public final class RedditAiTldrExtension {
         hdr.setTextColor(Color.WHITE);
         hdr.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
         hdr.setTypeface(null, Typeface.BOLD);
-        hdr.setPadding(0, 0, 0, dp(uiCtx, 10));
+        hdr.setPadding(0, 0, 0, dp(uiCtx, 4));
         container.addView(hdr);
+
+        if (metaLine != null && !metaLine.isEmpty()) {
+            TextView meta = new TextView(uiCtx);
+            meta.setText(metaLine);
+            meta.setTextColor(Color.parseColor("#9A9AA2"));
+            meta.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+            meta.setLineSpacing(dp(uiCtx, 2), 1.0f);
+            meta.setPadding(0, 0, 0, dp(uiCtx, 10));
+            meta.setOnClickListener(v -> showDiagnosticsDialog(uiCtx));
+            container.addView(meta);
+        }
 
         ScrollView sv = new ScrollView(uiCtx);
         sv.setLayoutParams(new LinearLayout.LayoutParams(
@@ -536,7 +572,8 @@ public final class RedditAiTldrExtension {
         tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         tv.setLineSpacing(dp(uiCtx, 4), 1.1f);
         tv.setTextIsSelectable(true);
-        tv.setPadding(0, dp(uiCtx, 2), dp(uiCtx, 4), dp(uiCtx, 12));
+        // Extra right padding keeps text clear of the always-visible scrollbar track
+        tv.setPadding(0, dp(uiCtx, 2), dp(uiCtx, 14), dp(uiCtx, 12));
         tv.setText(renderSimpleMarkdown(markdown));
         sv.addView(tv);
         container.addView(sv);
@@ -550,6 +587,7 @@ public final class RedditAiTldrExtension {
         actions.setGravity(android.view.Gravity.END);
         actions.setPadding(0, dp(uiCtx, 10), 0, dp(uiCtx, 2));
 
+        actions.addView(actionBtn(uiCtx, "Info", "#8E8E98", v -> showDiagnosticsDialog(uiCtx)));
         if (postUrl != null && !postUrl.isEmpty()) {
             actions.addView(actionBtn(uiCtx, "Refresh", "#AAAAAA", v -> {
                 safeDismiss(dialog);
@@ -596,13 +634,48 @@ public final class RedditAiTldrExtension {
         }
     }
 
+    private static void showDiagnosticsDialog(Context uiCtx) {
+        int total = 0, withBody = 0, withComments = 0, totalComments = 0;
+        synchronized (sGqlThreads) {
+            for (ThreadData t : sGqlThreads.values()) {
+                if (t.title.isEmpty()) continue;
+                total++;
+                if (!t.selftext.isEmpty()) withBody++;
+                if (!t.comments.isEmpty()) {
+                    withComments++;
+                    totalComments += t.comments.size();
+                }
+            }
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append("Patch: Reddit AI TL;DR ").append(PATCH_VERSION).append('\n');
+        sb.append("Scope: ").append(sCurrentSubreddit.isEmpty() ? "Home Feed" : sCurrentSubreddit);
+        if (!sCurrentSearchQuery.isEmpty()) sb.append(" · Search \"").append(sCurrentSearchQuery).append('"');
+        sb.append('\n');
+        sb.append("Buffer: ").append(total).append(" posts (")
+                .append(withBody).append(" bodies, ")
+                .append(withComments).append(" w/ comments, ")
+                .append(totalComments).append(" total comments)\n");
+        sb.append("Live comment fetch: ").append(sCommentGqlStatus).append('\n');
+        sb.append("Session: OkHttp=").append(sRedditOkHttpClient != null ? "yes" : "no")
+                .append(" · Bearer=").append(sBearerToken != null ? "yes" : "no")
+                .append(" · Loid=").append(sLoid != null ? "yes" : "no").append('\n');
+        sb.append("Last GQL: ").append(sLastGqlInfo).append("\n\n");
+        sb.append("Last run:\n").append(sLastRunSummary);
+        new AlertDialog.Builder(uiCtx)
+                .setTitle("How this worked (Diagnostics)")
+                .setMessage(sb.toString())
+                .setPositiveButton("Close", null)
+                .show();
+    }
+
     private static TextView actionBtn(Context ctx, String text, String hex, View.OnClickListener onClick) {
         TextView b = new TextView(ctx);
         b.setText(text.toUpperCase());
         b.setTextColor(Color.parseColor(hex));
-        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         b.setTypeface(null, Typeface.BOLD);
-        b.setPadding(dp(ctx, 11), dp(ctx, 8), dp(ctx, 11), dp(ctx, 8));
+        b.setPadding(dp(ctx, 8), dp(ctx, 8), dp(ctx, 8), dp(ctx, 8));
         b.setOnClickListener(onClick);
         return b;
     }
@@ -617,37 +690,18 @@ public final class RedditAiTldrExtension {
             return;
         }
         final String targetSub = sCurrentSubreddit;
-        List<ThreadData> snapshot = collectDigestThreads(targetSub);
-        String scopeLabel = targetSub.isEmpty() ? "Reddit Home Feed" : targetSub;
-        StringBuilder pb = new StringBuilder();
-        pb.append("Create a crisp, skimmable ").append(scopeLabel)
-                .append(" Digest grouping the most interesting threads below by theme. Highlight consensus/insights from any included comments and note comment counts. Skip fluff.\n\nThreads on feed:\n");
-        int count = 0;
-        for (ThreadData t : snapshot) {
-            if (t.title.isEmpty()) continue;
-            if (pb.length() > MAX_PROMPT_CHARS) break;
-            count++;
-            pb.append(count).append(". ");
-            if (!t.subreddit.isEmpty()) pb.append("[").append(t.subreddit).append("] ");
-            pb.append(t.title).append(" (").append(Math.max(t.commentCount, t.comments.size())).append(" comments)\n");
-            int added = 0;
-            for (String c : t.comments) {
-                if (added++ >= 3) break;
-                pb.append("   - ").append(c.length() > 220 ? c.substring(0, 220) + "..." : c).append('\n');
-            }
-        }
-        if (count == 0) {
+        final List<ThreadData> snapshot = collectDigestThreads(targetSub);
+        if (snapshot.isEmpty()) {
             toast(act, "Scroll the feed once so Reddit loads posts");
             return;
         }
-        final int finalCount = count;
-        final String prompt = pb.toString();
+        final String scopeLabel = targetSub.isEmpty() ? "Reddit Home Feed" : targetSub;
         final String dialogTitle = targetSub.isEmpty() ? "Reddit Feed Digest" : targetSub + " Digest";
 
         TextView loadingView = new TextView(act);
         int pad = dp(act, 20);
         loadingView.setPadding(pad, dp(act, 14), pad, dp(act, 14));
-        loadingView.setText("Drafting digest of " + finalCount + " posts...");
+        loadingView.setText("Preparing " + snapshot.size() + " posts...");
         AlertDialog loading = new AlertDialog.Builder(act)
                 .setTitle(dialogTitle)
                 .setView(loadingView)
@@ -656,9 +710,80 @@ public final class RedditAiTldrExtension {
         loading.show();
 
         EXECUTOR.execute(() -> {
+            final long startMs = System.currentTimeMillis();
+            // Step 1: Enrich top threads that don't have inline comments yet using Reddit's captured GQL comment template
+            int enrichedThreads = 0;
+            int enrichedComments = 0;
+            if (sCommentGqlBodyTemplate != null && sCommentGqlUrl != null && sRedditOkHttpClient != null) {
+                List<ThreadData> needComments = new ArrayList<>();
+                for (ThreadData t : snapshot) {
+                    if (!t.postId.isEmpty() && t.comments.isEmpty() && t.commentCount >= 1) {
+                        needComments.add(t);
+                    }
+                }
+                java.util.Collections.sort(needComments, (a, b) -> Integer.compare(b.commentCount, a.commentCount));
+                int maxEnrich = Math.min(5, needComments.size());
+                for (int i = 0; i < maxEnrich; i++) {
+                    ThreadData target = needComments.get(i);
+                    final int idx = i + 1;
+                    final int totalE = maxEnrich;
+                    final int curC = enrichedComments;
+                    MAIN.post(() -> loadingView.setText("Fetching comments " + idx + "/" + totalE
+                            + " (" + curC + " loaded so far)..."));
+                    int got = fetchCommentsViaCapturedGql(target);
+                    if (got > 0) {
+                        enrichedThreads++;
+                        enrichedComments += got;
+                    }
+                }
+            }
+
+            // Step 2: Build rich prompt including post bodies (selftext) + real comments
+            int bodyCount = 0;
+            int commentTotal = 0;
+            int threadsWithComments = 0;
+            int count = 0;
+            StringBuilder pb = new StringBuilder();
+            pb.append("Create a crisp, skimmable ").append(scopeLabel)
+                    .append(" Digest grouping the most interesting threads below by theme. ")
+                    .append("Prioritize concrete facts, updates, answers, and consensus from the post bodies and comments. ")
+                    .append("Do NOT write meta apologies or notes about missing comments — simply summarize what is present and note comment counts naturally.\n\n")
+                    .append("Threads on feed:\n");
+            for (ThreadData t : snapshot) {
+                if (t.title.isEmpty()) continue;
+                if (pb.length() > MAX_PROMPT_CHARS) break;
+                count++;
+                pb.append(count).append(". ");
+                if (!t.subreddit.isEmpty()) pb.append("[").append(t.subreddit).append("] ");
+                pb.append(t.title).append(" (").append(Math.max(t.commentCount, t.comments.size())).append(" comments)\n");
+                if (!t.selftext.isEmpty()) {
+                    bodyCount++;
+                    String body = t.selftext.replaceAll("\\s+", " ").trim();
+                    if (body.length() > 360) body = body.substring(0, 360) + "...";
+                    pb.append("   Body: ").append(body).append('\n');
+                }
+                if (!t.comments.isEmpty()) {
+                    threadsWithComments++;
+                    int added = 0;
+                    for (String c : t.comments) {
+                        if (added++ >= 4) break;
+                        commentTotal++;
+                        pb.append("   - ").append(c.length() > 240 ? c.substring(0, 240) + "..." : c).append('\n');
+                    }
+                }
+            }
+
+            final int finalCount = count;
+            final int finalBodies = bodyCount;
+            final int finalComments = commentTotal;
+            final int finalThreadsWithComments = threadsWithComments;
+            final int finalEnrichedThreads = enrichedThreads;
+            final String prompt = pb.toString();
+
             String modelUsed = null;
             String summary = null;
             String lastErr = null;
+            final List<String> tierLog = new ArrayList<>();
             if (!geminiKey.isEmpty()) {
                 String primary = sp.getString(KEY_GEMINI_MODEL, DEFAULT_MODEL);
                 List<String> chain = new ArrayList<>();
@@ -667,7 +792,10 @@ public final class RedditAiTldrExtension {
                 for (String candidate : chain) {
                     try {
                         final String lm = candidate;
-                        MAIN.post(() -> loadingView.setText("Drafting digest with " + lm + "..."));
+                        final String note = tierLog.isEmpty()
+                                ? "Sending " + finalCount + " posts (" + finalBodies + " bodies, " + finalComments + " comments) to " + lm + "..."
+                                : tierLog.get(tierLog.size() - 1) + "\nTrying " + lm + "...";
+                        MAIN.post(() -> loadingView.setText(note));
                         summary = callGemini(geminiKey, candidate, prompt);
                         if (summary != null && !summary.trim().isEmpty()) {
                             modelUsed = candidate;
@@ -675,28 +803,48 @@ public final class RedditAiTldrExtension {
                         }
                     } catch (Exception e) {
                         lastErr = candidate + ": " + e.getMessage();
+                        tierLog.add(candidate + " failed (" + shortErr(e.getMessage()) + ")");
                     }
                 }
             }
             if ((summary == null || summary.trim().isEmpty()) && HEX48.matcher(phoneKey).matches()) {
                 try {
+                    MAIN.post(() -> loadingView.setText("Trying local qwen-phone..."));
                     summary = callQwenPhone(phoneKey, prompt);
                     modelUsed = "qwen-phone";
                 } catch (Exception e) {
                     lastErr = (lastErr == null ? "" : lastErr + " | ") + e.getMessage();
+                    tierLog.add("qwen-phone failed (" + shortErr(e.getMessage()) + ")");
                 }
             }
             if (summary == null || summary.trim().isEmpty()) {
+                sLastRunSummary = dialogTitle + " failed: " + (lastErr != null ? lastErr : "no key");
                 showError(act, loading, act, new Intent(Intent.ACTION_SEND), "", "",
                         "Digest failed.\n" + (lastErr != null ? lastErr : "Check API key."));
                 return;
             }
             final String out = summary.trim();
+            final String elapsed = String.format(java.util.Locale.US, "%.1fs", (System.currentTimeMillis() - startMs) / 1000.0);
             final String hdr = (targetSub.isEmpty() ? "Feed Digest" : targetSub + " Digest")
-                    + " (" + finalCount + " posts) · " + modelUsed;
+                    + " (" + finalCount + " posts)";
+            StringBuilder mb = new StringBuilder();
+            mb.append("Input: ").append(finalCount).append(" titles · ")
+                    .append(finalBodies).append(" bodies · ")
+                    .append(finalComments).append(" comments");
+            if (finalComments > 0) {
+                mb.append(" (").append(finalThreadsWithComments).append(" threads");
+                if (finalEnrichedThreads > 0) mb.append(", ").append(finalEnrichedThreads).append(" fetched live");
+                mb.append(')');
+            } else if (sCommentGqlBodyTemplate == null) {
+                mb.append(" (open 1 post once to unlock live comment fetch)");
+            }
+            mb.append(" · ").append(modelUsed).append(" · ").append(elapsed);
+            if (!tierLog.isEmpty()) mb.append(" · Fallback: ").append(String.join(", ", tierLog));
+            final String metaLine = mb.toString();
+            sLastRunSummary = hdr + "\n" + metaLine;
             MAIN.post(() -> {
                 safeDismiss(loading);
-                showResultDialog(act, act, new Intent(Intent.ACTION_SEND), "", "", hdr, out);
+                showResultDialog(act, act, new Intent(Intent.ACTION_SEND), "", "", hdr, metaLine, out);
             });
         });
     }
@@ -732,7 +880,11 @@ public final class RedditAiTldrExtension {
                 .replace("&", "&amp;")
                 .replace("<", "&lt;")
                 .replace(">", "&gt;");
+        // Markdown headings (#, ##, ###) -> clean bold line
+        escaped = escaped.replaceAll("(?m)^#{1,4}\\s+(.+)$", "<b>$1</b>");
+        // Bold (**text**) before italic (*text*)
         escaped = escaped.replaceAll("\\*\\*(.+?)\\*\\*", "<b>$1</b>");
+        escaped = escaped.replaceAll("(?<!\\*)\\*([^\\s*][^*]*?)\\*(?!\\*)", "<i>$1</i>");
         escaped = escaped.replaceAll("`([^`]+)`", "<tt>$1</tt>");
         escaped = escaped.replaceAll("(?m)^-\\s+", "• ");
         escaped = escaped.replace("\n", "<br/>");
@@ -740,6 +892,16 @@ public final class RedditAiTldrExtension {
             return Html.fromHtml(escaped, Html.FROM_HTML_MODE_LEGACY);
         }
         return Html.fromHtml(escaped);
+    }
+
+    private static String shortErr(String msg) {
+        if (msg == null) return "err";
+        String m = msg.toLowerCase();
+        if (m.contains("timeout") || m.contains("timed out")) return "timeout";
+        if (m.contains("429")) return "rate limit";
+        if (m.contains("403")) return "HTTP 403";
+        if (m.contains("404")) return "HTTP 404";
+        return trimErr(msg);
     }
 
     private static String resolveCanonicalUrl(String url) throws Exception {
@@ -924,10 +1086,94 @@ public final class RedditAiTldrExtension {
             if (json != null && json.length() > 100
                     && (json.contains("\"t1_") || json.contains("\"t3_") || json.contains("comment"))) {
                 final String finalUrl = reqUrl;
-                INGEST_EXECUTOR.execute(() -> ingestGqlJson(json, finalUrl));
+                final String reqBodyMaybe = tryReadRequestBody(req);
+                INGEST_EXECUTOR.execute(() -> ingestGqlJson(json, finalUrl, reqBodyMaybe));
             }
         } catch (Throwable ignored) {
             // Never disrupt Reddit's networking
+        }
+    }
+
+    private static String tryReadRequestBody(Object req) {
+        if (req == null) return null;
+        try {
+            Object body = req.getClass().getMethod("body").invoke(req);
+            if (body == null) return null;
+            try {
+                Object oneShot = body.getClass().getMethod("isOneShot").invoke(body);
+                if (Boolean.TRUE.equals(oneShot)) return null;
+            } catch (Throwable ignored) {}
+            Object lenObj = body.getClass().getMethod("contentLength").invoke(body);
+            long len = lenObj instanceof Number ? ((Number) lenObj).longValue() : -1L;
+            if (len <= 0 || len > 8192) return null;
+            ClassLoader cl = req.getClass().getClassLoader();
+            Class<?> bufCls = Class.forName("okio.Buffer", false, cl);
+            Object buf = bufCls.getDeclaredConstructor().newInstance();
+            for (java.lang.reflect.Method m : body.getClass().getMethods()) {
+                if ("writeTo".equals(m.getName()) && m.getParameterTypes().length == 1
+                        && m.getParameterTypes()[0].isAssignableFrom(bufCls)) {
+                    m.invoke(body, buf);
+                    Object str = bufCls.getMethod("readUtf8").invoke(buf);
+                    return str != null ? str.toString() : null;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private static int fetchCommentsViaCapturedGql(ThreadData target) {
+        String url = sCommentGqlUrl;
+        String tmpl = sCommentGqlBodyTemplate;
+        String oldId = sCommentGqlTargetId;
+        Object client = sRedditOkHttpClient;
+        if (url == null || tmpl == null || oldId == null || client == null || target.postId.isEmpty()) return 0;
+        if (oldId.equals(target.postId)) return target.comments.size();
+        Object resp = null;
+        try {
+            String newBody = tmpl.replace(oldId, target.postId);
+            if (newBody.equals(tmpl)) return 0;
+            ClassLoader cl = client.getClass().getClassLoader();
+            Class<?> mtCls = Class.forName("okhttp3.MediaType", false, cl);
+            Object mt = mtCls.getMethod("parse", String.class).invoke(null, "application/json; charset=UTF-8");
+            Class<?> rbCls = Class.forName("okhttp3.RequestBody", false, cl);
+            Object reqBody = rbCls.getMethod("create", String.class, mtCls).invoke(null, newBody, mt);
+            Class<?> bCls = Class.forName("okhttp3.Request$Builder", false, cl);
+            Object b = bCls.getDeclaredConstructor().newInstance();
+            bCls.getMethod("url", String.class).invoke(b, url);
+            bCls.getMethod("post", rbCls).invoke(b, reqBody);
+            java.lang.reflect.Method hM = bCls.getMethod("header", String.class, String.class);
+            if (sBearerToken != null && !sBearerToken.isEmpty()) hM.invoke(b, "Authorization", sBearerToken);
+            if (sUserAgent != null && !sUserAgent.isEmpty()) hM.invoke(b, "User-Agent", sUserAgent);
+            if (sLoid != null && !sLoid.isEmpty()) hM.invoke(b, "X-Reddit-Loid", sLoid);
+            if (sSession != null && !sSession.isEmpty()) hM.invoke(b, "X-Reddit-Session", sSession);
+            Object req = bCls.getMethod("build").invoke(b);
+            Class<?> reqCls = Class.forName("okhttp3.Request", false, cl);
+            Object call = client.getClass().getMethod("newCall", reqCls).invoke(client, req);
+            resp = call.getClass().getMethod("execute").invoke(call);
+            int code = (Integer) resp.getClass().getMethod("code").invoke(resp);
+            if (code != 200) {
+                Log.w(TAG, "GQL comment replay HTTP " + code + " for " + target.postId);
+                return 0;
+            }
+            Object bodyObj = resp.getClass().getMethod("body").invoke(resp);
+            String json = bodyObj != null ? (String) bodyObj.getClass().getMethod("string").invoke(bodyObj) : "";
+            if (json == null || json.isEmpty()) return 0;
+            int before = target.comments.size();
+            Object parsed = json.trim().startsWith("{") ? new JSONObject(json) : new JSONArray(json);
+            java.util.Map<String, Integer> tc = new java.util.LinkedHashMap<>();
+            java.util.Set<String> ts = new java.util.LinkedHashSet<>();
+            java.util.Set<String> tp = new java.util.LinkedHashSet<>();
+            walkGqlNode(parsed, target, target.postId, tc, ts, tp, new String[]{target.subreddit}, 0);
+            int added = target.comments.size() - before;
+            Log.i(TAG, "GQL enriched " + target.postId + " +" + added + " comments");
+            return added;
+        } catch (Throwable t) {
+            Log.w(TAG, "GQL comment replay err: " + t.getMessage());
+            return 0;
+        } finally {
+            if (resp instanceof java.io.Closeable) {
+                try { ((java.io.Closeable) resp).close(); } catch (Throwable ignored) {}
+            }
         }
     }
 
@@ -979,7 +1225,7 @@ public final class RedditAiTldrExtension {
         return null;
     }
 
-    private static void ingestGqlJson(String raw, String reqUrl) {
+    private static void ingestGqlJson(String raw, String reqUrl, String reqBodyMaybe) {
         try {
             String trimmed = raw.trim();
             if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return;
@@ -1058,6 +1304,18 @@ public final class RedditAiTldrExtension {
                     + " subs=" + touchedSubs.size()
                     + " commentsAdded=" + totalAdded
                     + " activeSub=" + (sCurrentSubreddit.isEmpty() ? "HOME" : sCurrentSubreddit));
+            sLastGqlInfo = "posts=" + titledPosts.size() + " subs=" + touchedSubs.size()
+                    + " comments+=" + totalAdded + " (" + (sCurrentSubreddit.isEmpty() ? "HOME" : sCurrentSubreddit) + ")";
+
+            // Capture Reddit's own single-post GQL comment query template so Digest can enrich feed/search posts later!
+            if (titledPosts.size() <= 1 && bestCommentPost != null && bestCommentAdded >= 2
+                    && reqBodyMaybe != null && reqBodyMaybe.contains(bestCommentPost) && reqUrl.contains("gql")) {
+                sCommentGqlUrl = reqUrl;
+                sCommentGqlBodyTemplate = reqBodyMaybe;
+                sCommentGqlTargetId = bestCommentPost;
+                sCommentGqlStatus = "Ready (captured from " + bestCommentPost + ")";
+                Log.i(TAG, "Captured GQL comment query template from postId=" + bestCommentPost);
+            }
 
             // Single-thread comment load -> offer direct TL;DR pill for that thread
             if (titledPosts.size() <= 1 && bestCommentPost != null && bestCommentAdded >= 2) {
@@ -1095,6 +1353,7 @@ public final class RedditAiTldrExtension {
         ThreadData bucket = sGqlThreads.get(postId);
         if (bucket == null) {
             bucket = new ThreadData();
+            bucket.postId = postId;
             sGqlThreads.put(postId, bucket);
         }
         return bucket;
@@ -1706,6 +1965,7 @@ public final class RedditAiTldrExtension {
     }
 
     private static final class ThreadData {
+        String postId = "";
         String subreddit = "";
         String title = "";
         String author = "";

@@ -59,6 +59,7 @@ import java.util.regex.Pattern;
 @SuppressWarnings("unused")
 public final class YouTubeAiTldrExtension {
     private static final String TAG = "YouTubeAiTldr";
+    private static final String PATCH_VERSION = "v1.1.4";
     private static final String PREFS = "morphe_youtube_ai_tldr";
     private static final String KEY_GEMINI_API = "gemini_api_key";
     private static final String KEY_GEMINI_MODEL = "gemini_model";
@@ -102,6 +103,7 @@ public final class YouTubeAiTldrExtension {
     private static volatile View sActivePill = null;
     private static volatile String sActivePillVideoId = null;
     private static Runnable sPendingPillTask = null;
+    private static volatile String sLastRunSummary = "No recap run yet.";
 
     private static final String SYSTEM_PROMPT =
             "You write rich, insightful, easy-to-skim YouTube comment recaps for people reading on a phone.\n\n" +
@@ -243,7 +245,8 @@ public final class YouTubeAiTldrExtension {
         if (!forceRefresh) {
             String cached = getCachedRecap(sp, videoId);
             if (cached != null) {
-                showResultDialog(act, videoId, "Comment TL;DR (cached)", cached);
+                showResultDialog(act, videoId, "Comment TL;DR (cached)",
+                        "Source: 24h on-device cache · video " + videoId + " · tap INFO for details", cached);
                 return;
             }
         }
@@ -262,6 +265,7 @@ public final class YouTubeAiTldrExtension {
 
         RECAP_EXECUTOR.execute(() -> {
             try {
+                final long startMs = System.currentTimeMillis();
                 List<String> comments = fetchTopComments(videoId);
                 if (comments.isEmpty()) {
                     showError(act, loading, videoId, "Comments are disabled or unavailable for this video.");
@@ -283,6 +287,7 @@ public final class YouTubeAiTldrExtension {
                 String modelUsed = null;
                 String summary = null;
                 String lastErr = null;
+                final List<String> tierLog = new ArrayList<>();
 
                 if (!geminiKey.isEmpty()) {
                     String primary = sp.getString(KEY_GEMINI_MODEL, DEFAULT_MODEL);
@@ -294,7 +299,10 @@ public final class YouTubeAiTldrExtension {
                     for (String candidate : chain) {
                         try {
                             final String labelModel = candidate;
-                            MAIN.post(() -> loadingView.setText("Drafting recap with " + labelModel + "..."));
+                            final String note = tierLog.isEmpty()
+                                    ? "Sending " + comments.size() + " top comments to " + labelModel + "..."
+                                    : tierLog.get(tierLog.size() - 1) + "\nTrying " + labelModel + "...";
+                            MAIN.post(() -> loadingView.setText(note));
                             summary = callGemini(geminiKey, candidate, prompt);
                             if (summary != null && !summary.trim().isEmpty()) {
                                 modelUsed = candidate;
@@ -302,6 +310,7 @@ public final class YouTubeAiTldrExtension {
                             }
                         } catch (Exception e) {
                             lastErr = candidate + ": " + e.getMessage();
+                            tierLog.add(candidate + " failed (" + shortErr(e.getMessage()) + ")");
                             Log.w(TAG, "Tier failed: " + lastErr);
                         }
                     }
@@ -314,16 +323,24 @@ public final class YouTubeAiTldrExtension {
                         modelUsed = "qwen-phone";
                     } catch (Exception e) {
                         lastErr = (lastErr == null ? "" : lastErr + " | ") + "qwen-phone: " + e.getMessage();
+                        tierLog.add("qwen-phone failed (" + shortErr(e.getMessage()) + ")");
                     }
                 }
 
                 if (summary == null || summary.trim().isEmpty()) {
+                    sLastRunSummary = "Failed on " + videoId + ": " + (lastErr != null ? lastErr : "no key");
                     showError(act, loading, videoId, "All models failed.\n" + (lastErr != null ? lastErr : "Check API key or qwen-phone."));
                     return;
                 }
 
                 final String finalSummary = summary.trim();
-                final String header = "TL;DR (" + comments.size() + " comments) · " + modelUsed;
+                final String elapsed = String.format(java.util.Locale.US, "%.1fs", (System.currentTimeMillis() - startMs) / 1000.0);
+                final String header = "TL;DR (" + comments.size() + " comments)";
+                final String metaLine = "Source: " + comments.size() + " top comments"
+                        + (!videoTitle.isEmpty() ? " + title" : "")
+                        + " · Model: " + modelUsed + " · " + elapsed
+                        + (!tierLog.isEmpty() ? " · Fallback: " + String.join(", ", tierLog) : "");
+                sLastRunSummary = header + "\n" + metaLine;
                 sp.edit()
                         .putString(KEY_CACHE_PREFIX + videoId, finalSummary)
                         .putLong(KEY_CACHE_TS_PREFIX + videoId, System.currentTimeMillis())
@@ -334,7 +351,7 @@ public final class YouTubeAiTldrExtension {
                     if (videoId.equals(sActivePillVideoId) && sActivePill instanceof TextView) {
                         ((TextView) sActivePill).setText("⚡ TL;DR ✓");
                     }
-                    showResultDialog(act, videoId, header, finalSummary);
+                    showResultDialog(act, videoId, header, metaLine, finalSummary);
                 });
             } catch (Throwable t) {
                 Log.e(TAG, "Recap error", t);
@@ -591,7 +608,7 @@ public final class YouTubeAiTldrExtension {
         });
     }
 
-    private static void showResultDialog(Activity act, String videoId, String title, String markdown) {
+    private static void showResultDialog(Activity act, String videoId, String title, String metaLine, String markdown) {
         int screenH = act.getResources().getDisplayMetrics().heightPixels;
         int screenW = act.getResources().getDisplayMetrics().widthPixels;
 
@@ -610,8 +627,19 @@ public final class YouTubeAiTldrExtension {
         hdr.setTextColor(Color.WHITE);
         hdr.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
         hdr.setTypeface(null, Typeface.BOLD);
-        hdr.setPadding(0, 0, 0, dp(act, 10));
+        hdr.setPadding(0, 0, 0, dp(act, 4));
         container.addView(hdr);
+
+        if (metaLine != null && !metaLine.isEmpty()) {
+            TextView meta = new TextView(act);
+            meta.setText(metaLine);
+            meta.setTextColor(Color.parseColor("#9A9AA2"));
+            meta.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+            meta.setLineSpacing(dp(act, 2), 1.0f);
+            meta.setPadding(0, 0, 0, dp(act, 10));
+            meta.setOnClickListener(v -> showDiagnosticsDialog(act, videoId));
+            container.addView(meta);
+        }
 
         ScrollView sv = new ScrollView(act);
         LinearLayout.LayoutParams svLp = new LinearLayout.LayoutParams(
@@ -625,7 +653,7 @@ public final class YouTubeAiTldrExtension {
         tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         tv.setLineSpacing(dp(act, 4), 1.1f);
         tv.setTextIsSelectable(true);
-        tv.setPadding(0, dp(act, 2), dp(act, 4), dp(act, 12));
+        tv.setPadding(0, dp(act, 2), dp(act, 14), dp(act, 12));
         tv.setText(renderSimpleMarkdown(markdown));
         sv.addView(tv);
         container.addView(sv);
@@ -639,6 +667,7 @@ public final class YouTubeAiTldrExtension {
         actions.setGravity(Gravity.END);
         actions.setPadding(0, dp(act, 10), 0, dp(act, 2));
 
+        actions.addView(actionBtn(act, "Info", "#8E8E98", v -> showDiagnosticsDialog(act, videoId)));
         actions.addView(actionBtn(act, "Refresh", "#AAAAAA", v -> {
             safeDismiss(dialog);
             startRecap(act, videoId, true);
@@ -671,20 +700,38 @@ public final class YouTubeAiTldrExtension {
         }
     }
 
+    private static void showDiagnosticsDialog(Activity act, String videoId) {
+        SharedPreferences sp = prefs(act);
+        String msg = "Patch: YouTube AI TL;DR " + PATCH_VERSION + "\n"
+                + "Video ID: " + videoId + "\n"
+                + "Comment fetch: youtubei/v1/next (2 pages, max 40 w/ likes)\n"
+                + "Auto-open popup: " + (sp.getBoolean(KEY_AUTO_OPEN, false) ? "ON" : "OFF") + "\n"
+                + "Primary tier: " + sp.getString(KEY_GEMINI_MODEL, DEFAULT_MODEL) + "\n"
+                + "Fallback chain: gemini-4-hydrogen → gemini-3.5-flash-lite → gemini-helium → gemma-3-27b-it → qwen-phone\n\n"
+                + "Last run:\n" + sLastRunSummary;
+        new AlertDialog.Builder(act)
+                .setTitle("How this worked (Diagnostics)")
+                .setMessage(msg)
+                .setPositiveButton("Close", null)
+                .show();
+    }
+
     private static TextView actionBtn(Context ctx, String label, String colorHex, View.OnClickListener onClick) {
         TextView b = new TextView(ctx);
         b.setText(label.toUpperCase());
         b.setTextColor(Color.parseColor(colorHex));
-        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         b.setTypeface(null, Typeface.BOLD);
-        b.setPadding(dp(ctx, 12), dp(ctx, 8), dp(ctx, 12), dp(ctx, 8));
+        b.setPadding(dp(ctx, 8), dp(ctx, 8), dp(ctx, 8), dp(ctx, 8));
         b.setOnClickListener(onClick);
         return b;
     }
 
     private static Spanned renderSimpleMarkdown(String md) {
         String escaped = md.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
+        escaped = escaped.replaceAll("(?m)^#{1,4}\\s+(.+)$", "<b>$1</b>");
         escaped = escaped.replaceAll("\\*\\*(.+?)\\*\\*", "<b>$1</b>");
+        escaped = escaped.replaceAll("(?<!\\*)\\*([^\\s*][^*]*?)\\*(?!\\*)", "<i>$1</i>");
         escaped = escaped.replaceAll("`([^`]+)`", "<tt>$1</tt>");
         escaped = escaped.replaceAll("(?m)^-\\s+", "• ");
         escaped = escaped.replace("\n", "<br/>");
@@ -692,6 +739,16 @@ public final class YouTubeAiTldrExtension {
             return Html.fromHtml(escaped, Html.FROM_HTML_MODE_LEGACY);
         }
         return Html.fromHtml(escaped);
+    }
+
+    private static String shortErr(String msg) {
+        if (msg == null) return "err";
+        String m = msg.toLowerCase();
+        if (m.contains("timeout") || m.contains("timed out")) return "timeout";
+        if (m.contains("429")) return "rate limit";
+        if (m.contains("403")) return "HTTP 403";
+        if (m.contains("404")) return "HTTP 404";
+        return trimErr(msg);
     }
 
     private static String postJson(String url, String json, int connectMs, int readMs) throws Exception {
