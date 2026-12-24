@@ -57,7 +57,7 @@ import java.util.regex.Pattern;
 @SuppressWarnings("unused")
 public final class RedditAiTldrExtension {
     private static final String TAG = "RedditAiTldr";
-    private static final String PATCH_VERSION = "v1.1.4";
+    private static final String PATCH_VERSION = "v1.1.5";
     private static final String PREFS = "morphe_reddit_ai_tldr";
     private static final String KEY_GEMINI_API = "gemini_api_key";
     private static final String KEY_GEMINI_MODEL = "gemini_model";
@@ -838,7 +838,8 @@ public final class RedditAiTldrExtension {
             } else if (sCommentGqlBodyTemplate == null) {
                 mb.append(" (open 1 post once to unlock live comment fetch)");
             }
-            mb.append(" · ").append(modelUsed).append(" · ").append(elapsed);
+            mb.append(" · ").append(modelUsed).append(" · ").append(elapsed)
+                    .append(" · ").append(out.length()).append(" chars");
             if (!tierLog.isEmpty()) mb.append(" · Fallback: ").append(String.join(", ", tierLog));
             final String metaLine = mb.toString();
             sLastRunSummary = hdr + "\n" + metaLine;
@@ -1741,7 +1742,7 @@ public final class RedditAiTldrExtension {
         HttpURLConnection conn = (HttpURLConnection) new URL(endpoint).openConnection();
         conn.setRequestMethod("POST");
         conn.setConnectTimeout(5000);
-        conn.setReadTimeout(10000);
+        conn.setReadTimeout("gemini-4-hydrogen".equals(model) ? 15000 : 12000);
         conn.setDoOutput(true);
         conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
         conn.setRequestProperty("x-goog-api-key", apiKey);
@@ -1758,10 +1759,40 @@ public final class RedditAiTldrExtension {
         if (code < 200 || code >= 300) {
             throw new Exception("Gemini " + model + " HTTP " + code + ": " + trimErr(resp));
         }
+        return extractGeminiText(resp, model);
+    }
+
+    private static String extractGeminiText(String resp, String model) throws Exception {
         JSONObject json = new JSONObject(resp);
-        return json.getJSONArray("candidates").getJSONObject(0)
-                .getJSONObject("content").getJSONArray("parts")
-                .getJSONObject(0).getString("text");
+        JSONArray cands = json.optJSONArray("candidates");
+        if (cands == null || cands.length() == 0) {
+            throw new Exception("no candidates from " + model);
+        }
+        JSONObject cand = cands.getJSONObject(0);
+        String finishReason = cand.optString("finishReason", "");
+        JSONObject content = cand.optJSONObject("content");
+        JSONArray parts = content != null ? content.optJSONArray("parts") : null;
+        if (parts == null || parts.length() == 0) {
+            throw new Exception("empty parts (finish=" + finishReason + ")");
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < parts.length(); i++) {
+            JSONObject p = parts.optJSONObject(i);
+            if (p == null || p.optBoolean("thought", false)) continue;
+            String t = p.optString("text", "");
+            if (!t.isEmpty()) sb.append(t);
+        }
+        String text = sb.toString().trim();
+        if (!finishReason.isEmpty() && !"STOP".equals(finishReason) && !"FINISH_REASON_UNSPECIFIED".equals(finishReason)) {
+            if (text.length() < 120) {
+                throw new Exception("finish=" + finishReason + " (" + text.length() + " chars)");
+            }
+        }
+        if (text.length() < 80) {
+            throw new Exception("truncated (" + text.length() + " chars, parts=" + parts.length() + ", finish=" + finishReason + ")");
+        }
+        Log.i(TAG, model + " OK chars=" + text.length() + " parts=" + parts.length() + " finish=" + finishReason);
+        return text;
     }
 
     private static String callQwenPhone(String key, String prompt) throws Exception {
