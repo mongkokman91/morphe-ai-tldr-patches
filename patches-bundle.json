@@ -1,7 +1,7 @@
 {
-  "created_at": "2026-12-24T06:25:30",
-  "description": "## [1.1.5](https://github.com/mongkokman91/morphe-ai-tldr-patches/compare/v1.1.4...v1.1.5) (2026-12-24)\n\n### 🐛 Bug Fixes\n\n* join all non-thought Gemini parts, reject truncated outputs, bump hydrogen timeout to 15s, reset YT cache to v3 ([2571037](https://github.com/mongkokman91/morphe-ai-tldr-patches/commit/2571037a5dee2581c954f399a4c1e1cea4bd58ef))",
-  "download_url": "https://github.com/mongkokman91/morphe-ai-tldr-patches/releases/download/v1.1.5/patches-1.1.5.mpp",
+  "created_at": "2026-12-25T06:02:09",
+  "description": "## [1.2.0](https://github.com/mongkokman91/morphe-ai-tldr-patches/compare/v1.1.5...v1.2.0) (2026-12-25)\n\n### ✨ New Features\n\n* automatic Morphe Home card TLDR and actual comment totals without autoplay ([c9d112d](https://github.com/mongkokman91/morphe-ai-tldr-patches/commit/c9d112de2113bb9cb14fc4282dcdbf553137c088))",
+  "download_url": "https://github.com/mongkokman91/morphe-ai-tldr-patches/releases/download/v1.2.0/patches-1.2.0.mpp",
   "signature_download_url": "",
-  "version": "1.1.5"
+  "version": "1.2.0"
 }
