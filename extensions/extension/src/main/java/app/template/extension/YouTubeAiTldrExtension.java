@@ -59,7 +59,7 @@ import java.util.regex.Pattern;
 @SuppressWarnings("unused")
 public final class YouTubeAiTldrExtension {
     private static final String TAG = "YouTubeAiTldr";
-    private static final String PATCH_VERSION = "v1.1.5";
+    private static final String PATCH_VERSION = "v1.2.0";
     private static final String PREFS = "morphe_youtube_ai_tldr";
     private static final String KEY_GEMINI_API = "gemini_api_key";
     private static final String KEY_GEMINI_MODEL = "gemini_model";
@@ -271,7 +271,7 @@ public final class YouTubeAiTldrExtension {
                     showError(act, loading, videoId, "Comments are disabled or unavailable for this video.");
                     return;
                 }
-                String videoTitle = readVideoTitle();
+                String videoTitle = videoId.equals(sLastVideoId) ? readVideoTitle() : "";
                 StringBuilder pb = new StringBuilder();
                 if (!videoTitle.isEmpty()) {
                     pb.append("Video title: ").append(videoTitle).append('\n');
@@ -361,6 +361,197 @@ public final class YouTubeAiTldrExtension {
         });
     }
 
+
+    // Separate Home cache: never substitutes a sampled comment count for the actual count.
+    private static final String HOME_PREF = "auto_home_recaps";
+    private static final String HOME_CACHE = "home_recap_v1_";
+
+    static final class HomeResult {
+        final String count, summary, status, model;
+        final int sampled;
+        final boolean complete;
+        HomeResult(String count, String summary, String status, String model, int sampled, boolean complete) {
+            this.count = count; this.summary = summary; this.status = status;
+            this.model = model; this.sampled = sampled; this.complete = complete;
+        }
+    }
+
+    static boolean homeEnabled(Context ctx) {
+        return prefs(ctx).getBoolean(HOME_PREF, true);
+    }
+
+    static HomeResult readHomeResult(Context ctx, String id) {
+        try {
+            String raw = prefs(ctx).getString(HOME_CACHE + id, null);
+            if (raw == null) return null;
+            JSONObject o = new JSONObject(raw);
+            if (System.currentTimeMillis() - o.optLong("ts", 0) > CACHE_TTL_MS) return null;
+            return new HomeResult(o.optString("count"), o.optString("summary"), o.optString("status"),
+                    o.optString("model"), o.optInt("sampled"), true);
+        } catch (Exception ignored) { return null; }
+    }
+
+    private static void storeHomeResult(Context ctx, String id, HomeResult result) throws Exception {
+        if (!result.complete) return;
+        SharedPreferences sp = prefs(ctx);
+        JSONObject o = new JSONObject().put("ts", System.currentTimeMillis()).put("count", result.count)
+                .put("summary", result.summary).put("status", result.status)
+                .put("model", result.model).put("sampled", result.sampled);
+        // Keep at most 160 Home results; do not clear the user's keys or watch-page cache.
+        SharedPreferences.Editor ed = sp.edit();
+        java.util.List<String> cacheKeys = new ArrayList<>();
+        for (String key : sp.getAll().keySet()) if (key.startsWith(HOME_CACHE) && !key.equals(HOME_CACHE + id)) cacheKeys.add(key);
+        if (cacheKeys.size() >= 160) {
+            cacheKeys.sort((a, b) -> Long.compare(homeCacheTime(sp, a), homeCacheTime(sp, b)));
+            for (int i = 0; i < cacheKeys.size() - 159; i++) ed.remove(cacheKeys.get(i));
+        }
+        ed.putString(HOME_CACHE + id, o.toString()).apply();
+    }
+
+    private static long homeCacheTime(SharedPreferences sp, String key) {
+        try { return new JSONObject(sp.getString(key, "")).optLong("ts", 0); }
+        catch (Exception ignored) { return 0; }
+    }
+
+    static HomeResult loadHomeResult(Context ctx, String id) throws Exception {
+        if (!VIDEO_ID_PATTERN.matcher(id).matches() || !homeEnabled(ctx)) return null;
+        HomeResult existing = readHomeResult(ctx, id);
+        if (existing != null) return existing;
+        SharedPreferences sp = prefs(ctx);
+        final String geminiKey = sp.getString(KEY_GEMINI_API, "").trim();
+        final String phoneKey = sp.getString(KEY_PHONE_KEY, "").trim();
+        CommentBundle data = fetchCommentBundle(id);
+        String count = data.count;
+        YouTubeHomeRecaps.publishCount(id, count);
+        if (data.comments.isEmpty()) {
+            HomeResult result = new HomeResult(count, "", "Comments unavailable", "", 0, !count.isEmpty() && count.startsWith("0 "));
+            storeHomeResult(ctx, id, result);
+            return result;
+        }
+        if (geminiKey.isEmpty() && !HEX48.matcher(phoneKey).matches())
+            return new HomeResult(count, "", "Set up TL;DR to generate recaps", "", data.comments.size(), false);
+        StringBuilder pb = new StringBuilder("Video ID: ").append(id).append('\n');
+        if (!data.title.isEmpty()) pb.append("Video title: ").append(data.title).append('\n');
+        pb.append("Top comments:").append('\n');
+        int sampled = 0;
+        for (String c : data.comments) {
+            if (pb.length() + c.length() > MAX_PROMPT_CHARS) break;
+            pb.append("- ").append(c).append('\n'); sampled++;
+        }
+        String summary = null, model = "";
+        if (!geminiKey.isEmpty()) {
+            LinkedHashSet<String> chain = new LinkedHashSet<>();
+            chain.add(sp.getString(KEY_GEMINI_MODEL, DEFAULT_MODEL));
+            java.util.Collections.addAll(chain, FALLBACK_CHAIN);
+            for (String candidate : chain) {
+                try {
+                    summary = callGemini(geminiKey, candidate, pb.toString());
+                    if (summary != null && !summary.trim().isEmpty()) { model = candidate; break; }
+                } catch (Exception ignored) { /* next free tier */ }
+            }
+        }
+        if ((summary == null || summary.trim().isEmpty()) && HEX48.matcher(phoneKey).matches()) {
+            try { summary = callQwenPhone(phoneKey, pb.toString()); model = "qwen-phone"; }
+            catch (Exception ignored) {}
+        }
+        if (summary == null || summary.trim().isEmpty())
+            return new HomeResult(count, "", "Recap unavailable · tap to retry", "", data.comments.size(), false);
+        HomeResult result = new HomeResult(count, summary.trim(), "", model, sampled, true);
+        storeHomeResult(ctx, id, result);
+        return result;
+    }
+
+    static void showHomeResult(Activity act, String id, HomeResult result) {
+        if (!result.summary.isEmpty()) showResultDialog(act, id, "Home comment TL;DR",
+                (result.count.isEmpty() ? "Total count unavailable" : result.count)
+                        + " · " + result.sampled + " sampled · " + result.model, result.summary);
+    }
+
+    private static final class CommentBundle {
+        final List<String> comments = new ArrayList<>();
+        String count = "", title = "";
+    }
+
+    // Only use explicitly named count fields in known YouTube comment headers; preserve abbreviated totals.
+    static String extractCommentCount(Object node, int depth) {
+        if (node == null || depth > 28) return "";
+        if (node instanceof JSONArray) {
+            JSONArray a = (JSONArray) node;
+            for (int i = 0; i < a.length(); i++) {
+                String found = extractCommentCount(a.opt(i), depth + 1);
+                if (!found.isEmpty()) return found;
+            }
+        } else if (node instanceof JSONObject) {
+            JSONObject object = (JSONObject) node;
+            JSONObject panel = object.optJSONObject("engagementPanelTitleHeaderRenderer");
+            if (panel != null && "Comments".equalsIgnoreCase(readText(panel.opt("title")).trim())) {
+                String display = normalizeCount(readText(panel.opt("contextualInfo")));
+                if (!display.isEmpty()) return display;
+            }
+            for (String header : new String[]{"commentsHeaderRenderer", "commentsEntryPointHeaderRenderer"}) {
+                JSONObject h = object.optJSONObject(header);
+                if (h == null) continue;
+                for (String key : new String[]{"countText", "commentCount", "commentsCount"}) {
+                    String display = normalizeCount(readText(h.opt(key)));
+                    if (!display.isEmpty()) return display;
+                }
+            }
+            java.util.Iterator<String> keys = object.keys();
+            while (keys.hasNext()) {
+                Object child = object.opt(keys.next());
+                if (!(child instanceof JSONObject) && !(child instanceof JSONArray)) continue;
+                String found = extractCommentCount(child, depth + 1);
+                if (!found.isEmpty()) return found;
+            }
+        }
+        return "";
+    }
+
+    private static String findVideoTitle(Object node, int depth) {
+        if (node == null || depth > 24) return "";
+        if (node instanceof JSONArray) {
+            JSONArray a = (JSONArray) node;
+            for (int i = 0; i < a.length(); i++) {
+                String found = findVideoTitle(a.opt(i), depth + 1);
+                if (!found.isEmpty()) return found;
+            }
+        } else if (node instanceof JSONObject) {
+            JSONObject obj = (JSONObject) node;
+            JSONObject primary = obj.optJSONObject("videoPrimaryInfoRenderer");
+            if (primary != null) return readText(primary.opt("title"));
+            java.util.Iterator<String> keys = obj.keys();
+            while (keys.hasNext()) {
+                Object child = obj.opt(keys.next());
+                if (!(child instanceof JSONObject) && !(child instanceof JSONArray)) continue;
+                String found = findVideoTitle(child, depth + 1);
+                if (!found.isEmpty()) return found;
+            }
+        }
+        return "";
+    }
+
+    private static String readText(Object value) {
+        if (value instanceof String) return (String) value;
+        if (!(value instanceof JSONObject)) return "";
+        JSONObject object = (JSONObject) value;
+        String simple = object.optString("simpleText", "");
+        if (!simple.isEmpty()) return simple;
+        JSONArray runs = object.optJSONArray("runs");
+        StringBuilder text = new StringBuilder();
+        if (runs != null) for (int i = 0; i < runs.length(); i++) {
+            JSONObject run = runs.optJSONObject(i);
+            if (run != null) text.append(run.optString("text"));
+        }
+        return text.toString();
+    }
+
+    static String normalizeCount(String value) {
+        String s = value.trim().replaceAll("\\s+", " ");
+        if (!s.matches("(?i)^[0-9][0-9,.]*(?:\\s?[KMB])?(?:\\s+comments?)?$")) return "";
+        return s.toLowerCase(java.util.Locale.US).endsWith("comment") || s.toLowerCase(java.util.Locale.US).endsWith("comments")
+                ? s : s + " comments";
+    }
+
     private static String readVideoTitle() {
         try {
             Class<?> vi = Class.forName("app.morphe.extension.youtube.patches.VideoInformation");
@@ -372,15 +563,27 @@ public final class YouTubeAiTldrExtension {
     }
 
     private static List<String> fetchTopComments(String videoId) throws Exception {
-        List<String> out = new ArrayList<>();
+        return fetchCommentBundle(videoId).comments;
+    }
+
+    private static CommentBundle fetchCommentBundle(String videoId) throws Exception {
+        CommentBundle result = new CommentBundle();
+        List<String> out = result.comments;
         // Step 1: get comments continuation token from youtubei/v1/next
         String req1 = "{\"context\":{\"client\":{\"clientName\":\"WEB\",\"clientVersion\":\""
                 + YT_CLIENT_VERSION + "\",\"hl\":\"en\",\"gl\":\"US\"}},\"videoId\":\"" + videoId + "\"}";
         String body1 = postJson(YT_NEXT_URL, req1, 8000, 10000);
+        try {
+            JSONObject first = new JSONObject(body1);
+            result.count = extractCommentCount(first, 0);
+            JSONObject details = first.optJSONObject("videoDetails");
+            if (details != null) result.title = details.optString("title", "");
+            if (result.title.isEmpty()) result.title = findVideoTitle(first, 0);
+        } catch (Exception ignored) {}
         Matcher tm = COMMENT_TOKEN_PATTERN.matcher(body1);
         if (!tm.find()) {
             Log.w(TAG, "No comments continuation token for " + videoId);
-            return out;
+            return result;
         }
         String token = tm.group(1);
 
@@ -391,6 +594,8 @@ public final class YouTubeAiTldrExtension {
                     + YT_CLIENT_VERSION + "\",\"hl\":\"en\",\"gl\":\"US\"}},\"continuation\":\"" + token + "\"}";
             String body = postJson(YT_NEXT_URL, req, 8000, 10000);
             JSONObject root = new JSONObject(body);
+            String total = extractCommentCount(root, 0);
+            if (!total.isEmpty()) result.count = total;
             walkCommentPayloads(root, out, seen, 0);
             if (page == 0 && out.size() < MAX_COMMENTS) {
                 token = extractNextContinuationToken(body, token);
@@ -399,7 +604,7 @@ public final class YouTubeAiTldrExtension {
             }
         }
         Log.i(TAG, "Fetched " + out.size() + " YouTube comments for " + videoId);
-        return out;
+        return result;
     }
 
     private static String extractNextContinuationToken(String body, String currentToken) {
@@ -602,6 +807,10 @@ public final class YouTubeAiTldrExtension {
         root.addView(phoneLabel);
         root.addView(phoneInput);
         root.addView(autoBox);
+        CheckBox homeBox = new CheckBox(act);
+        homeBox.setText("Automatic Home card recaps and comment counts");
+        homeBox.setChecked(sp.getBoolean(HOME_PREF, true));
+        root.addView(homeBox);
 
         new AlertDialog.Builder(act)
                 .setTitle("YouTube AI TL;DR Settings")
@@ -612,7 +821,7 @@ public final class YouTubeAiTldrExtension {
                     sp.edit()
                             .putString(KEY_GEMINI_API, api)
                             .putString(KEY_GEMINI_MODEL, MODELS[selected[0]])
-                            .putBoolean(KEY_AUTO_OPEN, autoBox.isChecked())
+                            .putBoolean(KEY_AUTO_OPEN, autoBox.isChecked()).putBoolean(HOME_PREF, homeBox.isChecked())
                             .apply();
                     if (phoneRaw.isEmpty()) {
                         sp.edit().remove(KEY_PHONE_KEY).apply();
@@ -812,7 +1021,7 @@ public final class YouTubeAiTldrExtension {
         return ctx.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
     }
 
-    private static Activity getTopActivity() {
+    static Activity getTopActivity() {
         try {
             Class<?> atCls = Class.forName("android.app.ActivityThread");
             Object at = atCls.getMethod("currentActivityThread").invoke(null);
