@@ -1,6 +1,6 @@
 # Patches
 
-> Generated from `patches-list.json` — **v1.1.5** (`main`) · **4 patches** across **4 apps** · back to [README](README.md)
+> Generated from `patches-list.json` — **v1.2.0** (`main`) · **4 patches** across **4 apps** · back to [README](README.md)
 
 ---
 
@@ -30,7 +30,7 @@
 
 | Patch | Details |
 |---|---|
-| **YouTube AI TL;DR** | Adds a 1-tap / auto-load AI comment TL;DR pill on YouTube videos (fast 5-tier free Gemini/Gemma/qwen-phone fallback, zero Litho fragility). |
+| **YouTube AI TL;DR** | Adds a comment TL;DR pill on videos and automatic Home card recaps with comment totals, using Morphe feed card IDs and the free fallback chain. |
 
 ---
 
@@ -40,6 +40,6 @@
 
 | Patch | Details |
 |---|---|
-| **YouTube AI TL;DR** | Adds a 1-tap / auto-load AI comment TL;DR pill on YouTube videos (fast 5-tier free Gemini/Gemma/qwen-phone fallback, zero Litho fragility). |
+| **YouTube AI TL;DR** | Adds a comment TL;DR pill on videos and automatic Home card recaps with comment totals, using Morphe feed card IDs and the free fallback chain. |
 
 ---

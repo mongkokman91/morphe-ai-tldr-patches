@@ -1,3 +1,9 @@
+## [1.2.0](https://github.com/mongkokman91/morphe-ai-tldr-patches/compare/v1.1.5...v1.2.0) (2026-12-25)
+
+### ✨ New Features
+
+* automatic Morphe Home card TLDR and actual comment totals without autoplay ([c9d112d](https://github.com/mongkokman91/morphe-ai-tldr-patches/commit/c9d112de2113bb9cb14fc4282dcdbf553137c088))
+
 ## [1.1.5](https://github.com/mongkokman91/morphe-ai-tldr-patches/compare/v1.1.4...v1.1.5) (2026-12-24)
 
 ### 🐛 Bug Fixes
