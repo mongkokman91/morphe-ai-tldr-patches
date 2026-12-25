@@ -11,7 +11,7 @@ private const val EXTENSION_CLASS = "Lapp/template/extension/YouTubeAiTldrExtens
 @Suppress("unused")
 val youtubeAiTldrPatch = patch(
     name = "YouTube AI TL;DR",
-    description = "Adds a 1-tap / auto-load AI comment TL;DR pill on YouTube videos (fast 5-tier free Gemini/Gemma/qwen-phone fallback, zero Litho fragility).",
+    description = "Adds a comment TL;DR pill on videos and automatic Home card recaps with comment totals, using Morphe feed card IDs and the free fallback chain.",
     default = true
 ) {
     compatibleWith(COMPATIBILITY_YOUTUBE_STOCK, COMPATIBILITY_YOUTUBE_MORPHE)
@@ -30,5 +30,21 @@ val youtubeAiTldrPatch = patch(
             0,
             "invoke-static { p0 }, $EXTENSION_CLASS->onVideoId(Ljava/lang/String;)V"
         )
+        // Reuse the supported Morphe feed-card binder; no playback, UI scraping, or
+        // ambiguous title-to-ID guessing. Keep watch recaps working if an older
+        // upstream bundle does not include the feed-card hook.
+        runCatching {
+            val feed = mutableClassDefBy("Lapp/morphe/extension/youtube/patches/FeedVideoActionsPatch;")
+            val bound = feed.methods.firstOrNull {
+                it.name == "onCardLaidOut" &&
+                    it.parameters.map { p -> p.type } == listOf("Landroid/view/ViewGroup;", "Ljava/lang/String;", "Z")
+            } ?: error("Morphe feed-card binder missing")
+            bound.addInstruction(
+                0,
+                "invoke-static { p0, p1, p2 }, Lapp/template/extension/YouTubeHomeRecaps;->onCardLaidOut(Landroid/view/ViewGroup;Ljava/lang/String;Z)V"
+            )
+        }.onFailure {
+            println("YouTube AI TL;DR: Home feed hook unavailable; watch recap preserved: " + it.message)
+        }
     }
 }
