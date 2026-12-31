@@ -1,3 +1,9 @@
+## [1.2.1](https://github.com/mongkokman91/morphe-ai-tldr-patches/compare/v1.2.0...v1.2.1) (2026-12-31)
+
+### 🐛 Bug Fixes
+
+* prioritize reliable YouTube TLDR model and test fallback policy ([8326a6b](https://github.com/mongkokman91/morphe-ai-tldr-patches/commit/8326a6bdd10418462c09aeb0dec2a1a61b7601f5))
+
 ## [1.2.0](https://github.com/mongkokman91/morphe-ai-tldr-patches/compare/v1.1.5...v1.2.0) (2026-12-25)
 
 ### ✨ New Features
