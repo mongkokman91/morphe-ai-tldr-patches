@@ -53,16 +53,18 @@ import java.util.regex.Pattern;
  * Native in-app AI TL;DR comment recap for YouTube Morphe.
  * Hooks VideoInformation.setVideoId(String) — zero Litho UI fragility!
  * Fetches top comments via YouTube's public youtubei/v1/next endpoint (zero auth, zero 403)
- * and summarizes with a fast 5-tier free fallback chain:
- *   gemini-4-hydrogen -> gemini-3.5-flash-lite -> gemini-helium -> gemma-3-27b-it -> qwen-phone
+ * and summarizes with a fast automatic fallback chain:
+ *   gemini-3.5-flash-lite -> gemma-3-27b-it -> qwen-phone.
+ * Hydrogen and Helium remain opt-in watch-page models, never automatic Home tiers.
  */
 @SuppressWarnings("unused")
 public final class YouTubeAiTldrExtension {
     private static final String TAG = "YouTubeAiTldr";
-    private static final String PATCH_VERSION = "v1.2.0";
+    private static final String PATCH_VERSION = "v1.2.1";
     private static final String PREFS = "morphe_youtube_ai_tldr";
     private static final String KEY_GEMINI_API = "gemini_api_key";
     private static final String KEY_GEMINI_MODEL = "gemini_model";
+    private static final String KEY_FAST_MODEL_MIGRATED = "migrated_fast_model_v121";
     private static final String KEY_PHONE_KEY = "qwen_phone_key";
     private static final String KEY_AUTO_OPEN = "auto_open_recap";
     private static final String KEY_MIGRATED_MANUAL_PILL = "migrated_manual_pill_v112";
@@ -72,19 +74,19 @@ public final class YouTubeAiTldrExtension {
     private static final long CACHE_TTL_MS = 24L * 60L * 60L * 1000L; // 24 hours
     private static final int MAX_PROMPT_CHARS = 14000;
     private static final int MAX_COMMENTS = 40;
-    private static final String DEFAULT_MODEL = "gemini-4-hydrogen";
-    private static final String[] MODELS = {
-            "gemini-4-hydrogen",
-            "gemini-3.5-flash-lite",
-            "gemini-helium",
-            "gemma-3-27b-it"
-    };
-    private static final String[] FALLBACK_CHAIN = {
-            "gemini-4-hydrogen",
-            "gemini-3.5-flash-lite",
-            "gemini-helium",
-            "gemma-3-27b-it"
-    };
+    private static final String DEFAULT_MODEL = YouTubeModelRouting.DEFAULT;
+    private static final String[] MODELS = YouTubeModelRouting.choices();
+
+    private static synchronized String primaryModel(SharedPreferences sp) {
+        String saved = sp.getString(KEY_GEMINI_MODEL, DEFAULT_MODEL);
+        boolean migrated = sp.getBoolean(KEY_FAST_MODEL_MIGRATED, false);
+        String selected = YouTubeModelRouting.migrate(saved, migrated);
+        if (!migrated || !selected.equals(saved)) {
+            sp.edit().putString(KEY_GEMINI_MODEL, selected)
+                    .putBoolean(KEY_FAST_MODEL_MIGRATED, true).apply();
+        }
+        return selected;
+    }
 
     private static final String YT_NEXT_URL = "https://www.youtube.com/youtubei/v1/next?prettyPrint=false";
     private static final String YT_CLIENT_VERSION = "2.20250301.00.00";
@@ -290,12 +292,7 @@ public final class YouTubeAiTldrExtension {
                 final List<String> tierLog = new ArrayList<>();
 
                 if (!geminiKey.isEmpty()) {
-                    String primary = sp.getString(KEY_GEMINI_MODEL, DEFAULT_MODEL);
-                    List<String> chain = new ArrayList<>();
-                    chain.add(primary);
-                    for (String m : FALLBACK_CHAIN) {
-                        if (!chain.contains(m)) chain.add(m);
-                    }
+                    List<String> chain = YouTubeModelRouting.chain(primaryModel(sp), false);
                     for (String candidate : chain) {
                         try {
                             final String labelModel = candidate;
@@ -440,14 +437,12 @@ public final class YouTubeAiTldrExtension {
         }
         String summary = null, model = "";
         if (!geminiKey.isEmpty()) {
-            LinkedHashSet<String> chain = new LinkedHashSet<>();
-            chain.add(sp.getString(KEY_GEMINI_MODEL, DEFAULT_MODEL));
-            java.util.Collections.addAll(chain, FALLBACK_CHAIN);
+            List<String> chain = YouTubeModelRouting.chain(primaryModel(sp), true);
             for (String candidate : chain) {
                 try {
                     summary = callGemini(geminiKey, candidate, pb.toString());
                     if (summary != null && !summary.trim().isEmpty()) { model = candidate; break; }
-                } catch (Exception ignored) { /* next free tier */ }
+                } catch (Exception e) { Log.w(TAG, "Home tier failed: " + candidate + ": " + shortErr(e.getMessage())); }
             }
         }
         if ((summary == null || summary.trim().isEmpty()) && HEX48.matcher(phoneKey).matches()) {
@@ -773,8 +768,8 @@ public final class YouTubeAiTldrExtension {
         apiInput.setHint("AIza...");
         apiInput.setText(sp.getString(KEY_GEMINI_API, ""));
 
-        TextView modelLabel = label(act, "Primary model (fast 5-tier free fallback):");
-        String currentModel = sp.getString(KEY_GEMINI_MODEL, DEFAULT_MODEL);
+        TextView modelLabel = label(act, "Primary model (3.5 Flash-Lite recommended; Hydrogen/Helium are watch-page only):");
+        String currentModel = primaryModel(sp);
         int modelIdx = 0;
         for (int i = 0; i < MODELS.length; i++) if (MODELS[i].equals(currentModel)) modelIdx = i;
         final int[] selected = {modelIdx};
@@ -946,8 +941,9 @@ public final class YouTubeAiTldrExtension {
                 + "Video ID: " + videoId + "\n"
                 + "Comment fetch: youtubei/v1/next (2 pages, max 40 w/ likes)\n"
                 + "Auto-open popup: " + (sp.getBoolean(KEY_AUTO_OPEN, false) ? "ON" : "OFF") + "\n"
-                + "Primary tier: " + sp.getString(KEY_GEMINI_MODEL, DEFAULT_MODEL) + "\n"
-                + "Fallback chain: gemini-4-hydrogen → gemini-3.5-flash-lite → gemini-helium → gemma-3-27b-it → qwen-phone\n\n"
+                + "Primary tier: " + primaryModel(sp) + "\n"
+                + "Watch fallback: " + String.join(" → ", YouTubeModelRouting.chain(primaryModel(sp), false)) + " → qwen-phone\n"
+                + "Home fallback: " + String.join(" → ", YouTubeModelRouting.chain(primaryModel(sp), true)) + " → qwen-phone\n\n"
                 + "Last run:\n" + sLastRunSummary;
         new AlertDialog.Builder(act)
                 .setTitle("How this worked (Diagnostics)")

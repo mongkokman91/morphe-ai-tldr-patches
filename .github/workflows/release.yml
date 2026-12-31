@@ -25,6 +25,12 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
+      - name: Test YouTube model routing
+        run: |
+          mkdir -p "$RUNNER_TEMP/youtube-model-tests"
+          javac -d "$RUNNER_TEMP/youtube-model-tests" extensions/extension/src/main/java/app/template/extension/YouTubeModelRouting.java tests/YouTubeModelRoutingTest.java
+          java -cp "$RUNNER_TEMP/youtube-model-tests" app.template.extension.YouTubeModelRoutingTest
+
       - name: Setup Node.js
         uses: actions/setup-node@v7
         with:
