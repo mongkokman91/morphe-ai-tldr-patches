@@ -64,7 +64,7 @@ jobs:
 
       - name: Upload .mpp artifact (branch test build)
         if: steps.release.outputs.new_release_published != 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: morphe-ai-tldr-patches-mpp
           path: patches/build/libs/patches-*.mpp
